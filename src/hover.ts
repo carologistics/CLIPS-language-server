@@ -8,15 +8,16 @@
 
 import type { SyntaxNode, Tree } from 'tree-sitter';
 import { MarkupKind, type Hover, type Position } from 'vscode-languageserver/node.js';
-import { CLIPS_VERSION, type BuiltinFunction } from './builtins.js';
+import { BUILTIN_FUNCTIONS, CLIPS_VERSION, type BuiltinFunction } from './builtins.js';
 import { BUILTIN_CLASS_PARENTS } from './classes.js';
 import { isDeclarationFile, type ExternalName, type HostFunction } from './declarations.js';
-import { bareVarName, findLocalReferences } from './locals.js';
+import { bareVarName, bindingKind, findLocalReferences } from './locals.js';
 import { toRange } from './lsp.js';
-import { instanceSitesFor, orderedFactSites } from './sites.js';
+import { instanceSitesFor } from './sites.js';
 import { enclosingLhsSlot, literalType, resolveRhsPatternSlot, resolveTemplateSlot } from './slots.js';
-import { functionNameKey, nameKey, type SymbolEntry, type SymbolTable } from './symbolTable.js';
+import { nameKey, type SymbolEntry, type SymbolTable } from './symbolTable.js';
 import { resolveTarget, type HoverTarget } from './targets.js';
+import { usageIndex, type UsageIndex } from './usageIndex.js';
 import { displayName, uriKey } from './uri.js';
 
 /**
@@ -120,8 +121,8 @@ export function render(target: HoverTarget, table: SymbolTable, context?: HoverC
  */
 function renderOrderedFact(name: string, reference: SyntaxNode, context?: HoverContext): string {
   const roots = context?.roots ?? [rootOf(reference)];
-  const sites = roots.reduce((total, root) => total + orderedFactSites(name, root).length, 0);
-  const rules = roots.reduce((total, root) => total + countReferencingRules(name, 'deftemplate_construct', root), 0);
+  const sites = sumOver(roots, (u) => u.orderedSites.get(name) ?? 0);
+  const rules = sumOver(roots, (u) => u.rulesByFact.get(name)?.size ?? 0);
 
   const usage = [
     sites > 0 ? `asserted at ${sites} site${sites === 1 ? '' : 's'}` : 'never asserted in the workspace',
@@ -445,9 +446,8 @@ function definedIn(entries: SymbolEntry[], context?: HoverContext): string {
 function dependencyLine(entries: SymbolEntry[], table: SymbolTable, roots: SyntaxNode[]): string | null {
   const node = entries[0].definitionNode;
   const name = entries[0].name;
-  /** Adds up a count over all roots. */
-  const sum = (count: (root: SyntaxNode) => number): number =>
-    roots.reduce((total, root) => total + count(root), 0);
+  /** Adds up a count over the usage indexes of all roots. */
+  const sum = (count: (usage: UsageIndex) => number): number => sumOver(roots, count);
 
   const FUNCTION_LIKE = new Set([
     'deffunction_construct',
@@ -456,11 +456,10 @@ function dependencyLine(entries: SymbolEntry[], table: SymbolTable, roots: Synta
   ]);
   if (entries.every((e) => FUNCTION_LIKE.has(e.definitionNode.type))) {
     const calls = sum(
-      (root) =>
-        root
-          .descendantsOfType('function_name')
+      (usage) =>
+        (usage.calls.get(name) ?? [])
           // A slot of an asserted template fact with the same name isn't a call.
-          .filter((fn) => functionNameKey(fn) === name && !(fn.parent && resolveRhsPatternSlot(fn.parent, table))).length
+          .filter((fn) => !(fn.parent && resolveRhsPatternSlot(fn.parent, table))).length
     );
     if (calls > 0) return `called by ${calls} site${calls === 1 ? '' : 's'}`;
     return entries.some((e) => e.definitionNode.type === 'deffunction_construct')
@@ -477,9 +476,9 @@ function dependencyLine(entries: SymbolEntry[], table: SymbolTable, roots: Synta
 
   if (node.type === 'deftemplate_construct') {
     const bits: string[] = [];
-    const rules = sum((root) => countReferencingRules(name, node.type, root));
+    const rules = sum((usage) => usage.rulesByFact.get(name)?.size ?? 0);
     if (rules > 0) bits.push(`${rules} rule${rules === 1 ? '' : 's'}`);
-    const deffacts = sum((root) => countReferencingDeffacts(name, root));
+    const deffacts = sum((usage) => usage.deffactsByFact.get(name)?.size ?? 0);
     if (deffacts > 0) bits.push(`${deffacts} deffacts`);
     return bits.length > 0 ? `used in ${bits.join(' · ')}` : null;
   }
@@ -488,21 +487,16 @@ function dependencyLine(entries: SymbolEntry[], table: SymbolTable, roots: Synta
     const bits: string[] = [];
     const subs = countSubclasses(name, table);
     if (subs > 0) bits.push(`${subs} subclass${subs === 1 ? '' : 'es'}`);
-    const rules = sum((root) => countReferencingRules(name, node.type, root));
+    const rules = sum((usage) => usage.rulesByClass.get(name)?.size ?? 0);
     if (rules > 0) bits.push(`${rules} rule${rules === 1 ? '' : 's'}`);
-    const methods = sum((root) => countRestrictingMethods(name, root));
+    const methods = sum((usage) => usage.methodsByClass.get(name)?.size ?? 0);
     if (methods > 0) bits.push(`${methods} method${methods === 1 ? '' : 's'}`);
     return bits.length > 0 ? `referenced by ${bits.join(' · ')}` : null;
   }
 
   if (node.type === 'defglobal_construct') {
-    let reads = 0;
-    let rebinds = 0;
-    for (const root of roots) {
-      const usage = globalUsage(name, root);
-      reads += usage.reads;
-      rebinds += usage.rebinds;
-    }
+    const reads = sum((usage) => usage.globals.get(name)?.reads ?? 0);
+    const rebinds = sum((usage) => usage.globals.get(name)?.rebinds ?? 0);
     const bits = [reads === 1 ? '1 read' : `${reads} reads`];
     if (rebinds > 0) bits.push(`${rebinds} rebind${rebinds === 1 ? '' : 's'}`);
     return bits.join(' · ');
@@ -510,43 +504,6 @@ function dependencyLine(entries: SymbolEntry[], table: SymbolTable, roots: Synta
 
   return null;
 }
-
-/**
- * Reads and `bind`s of a global; its own defglobal counts as neither.
- *
- * @param name - The global, `?*name*`.
- * @param root - A document's root.
- * @returns The counts.
- */
-function globalUsage(name: string, root: SyntaxNode): { reads: number; rebinds: number } {
-  let reads = 0;
-  let rebinds = 0;
-  for (const gv of root.descendantsOfType('global_variable')) {
-    if (gv.text !== name) continue;
-    if (gv.parent?.type === 'global_assignment') continue;
-
-    const variable = gv.parent;
-    const call = variable?.parent;
-    if (call?.type === 'function_call') {
-      const kids = call.namedChildren;
-      if (kids[0]?.type === 'function_name' && kids[0].text === 'bind' && kids[1]?.id === variable?.id) {
-        rebinds++;
-        continue;
-      }
-    }
-    reads++;
-  }
-  return { reads, rebinds };
-}
-
-/** Nodes whose first `name` is a fact or template name. */
-const FACT_HEAD_TYPES = [
-  'template_pattern_CE',
-  'ordered_pattern_CE',
-  'template_RHS_pattern',
-  'ordered_RHS_pattern',
-  'fact_set_member_template'
-];
 
 /**
  * Templates, ordered facts and `is-a` classes a rule's LHS matches.
@@ -570,76 +527,6 @@ function lhsPatternNames(defruleNode: SyntaxNode): string[] {
     }
   }
   return [...names];
-}
-
-/**
- * Whether a fact head names `name`.
- *
- * @param node - A pattern or fact node.
- * @param name - The unqualified name.
- */
-function factHeadMatches(node: SyntaxNode, name: string): boolean {
-  const nameNode = node.children.find((c) => c.type === 'name');
-  return nameNode !== undefined && nameKey(nameNode) === name;
-}
-
-/**
- * Rules that use a template (in a fact pattern) or a class (in `is-a`).
- *
- * @param name - The construct name.
- * @param kind - `deftemplate_construct` or `defclass_construct`.
- * @param root - A document's root.
- * @returns The number of rules.
- */
-function countReferencingRules(name: string, kind: string, root: SyntaxNode): number {
-  const ruleIds = new Set<number>();
-
-  /** Counts the rule that contains `ref`, if any. */
-  const record = (ref: SyntaxNode) => {
-    for (let a = ref.parent; a; a = a.parent) {
-      if (a.type === 'defrule_construct') {
-        ruleIds.add(a.id);
-        return;
-      }
-    }
-  };
-
-  if (kind === 'defclass_construct') {
-    for (const object of root.descendantsOfType('object_pattern_CE')) {
-      for (const attr of object.descendantsOfType('attribute_constraint')) {
-        if (/^\(\s*is-a\b/.test(attr.text) && attr.descendantsOfType('symbol').some((s) => s.text === name)) {
-          record(object);
-          break;
-        }
-      }
-    }
-  } else {
-    for (const ref of root.descendantsOfType(FACT_HEAD_TYPES)) {
-      if (factHeadMatches(ref, name)) record(ref);
-    }
-  }
-  return ruleIds.size;
-}
-
-/**
- * deffacts blocks with a fact of the template.
- *
- * @param name - The template.
- * @param root - A document's root.
- * @returns The number of blocks.
- */
-function countReferencingDeffacts(name: string, root: SyntaxNode): number {
-  const ids = new Set<number>();
-  for (const ref of root.descendantsOfType(['template_RHS_pattern', 'ordered_RHS_pattern'])) {
-    if (!factHeadMatches(ref, name)) continue;
-    for (let a = ref.parent; a; a = a.parent) {
-      if (a.type === 'deffacts_construct') {
-        ids.add(a.id);
-        break;
-      }
-    }
-  }
-  return ids.size;
 }
 
 /**
@@ -671,27 +558,17 @@ function countSubclasses(className: string, table: SymbolTable): number {
 }
 
 /**
- * Methods with a parameter restricted to the class.
+ * Adds up a count over documents, from their cached usage indexes (built
+ * once per parse, see usageIndex.ts) instead of walking every tree.
  *
- * @param className - The class.
- * @param root - A document's root.
- * @returns The number of methods.
+ * @param roots - Roots of the documents to count in.
+ * @param count - The count in one document.
+ * @returns The total.
  */
-function countRestrictingMethods(className: string, root: SyntaxNode): number {
-  const ids = new Set<number>();
-  for (const restriction of root.descendantsOfType([
-    'parameter_restriction',
-    'wildcard_parameter_restriction'
-  ])) {
-    if (!restriction.descendantsOfType('name').some((n) => nameKey(n) === className)) continue;
-    for (let a = restriction.parent; a; a = a.parent) {
-      if (a.type === 'defmethod_construct') {
-        ids.add(a.id);
-        break;
-      }
-    }
-  }
-  return ids.size;
+function sumOver(roots: SyntaxNode[], count: (usage: UsageIndex) => number): number {
+  let total = 0;
+  for (const root of roots) total += count(usageIndex(root));
+  return total;
 }
 
 /**
@@ -775,8 +652,8 @@ function slotList(construct: SyntaxNode, slotChildType: 'slot_definition' | 'slo
 }
 
 /**
- * A short constraint summary for a slot line, e.g. `auto|manual` or
- * `FLOAT 6.0–7.99`.
+ * A short constraint summary for a slot line, e.g. `auto|manual`,
+ * `FLOAT 6.0–7.99` or `required` for `(default ?NONE)`.
  *
  * @param slotDefinition - A slot definition.
  * @returns The summary, or `null`.
@@ -816,8 +693,13 @@ function slotBadge(slotDefinition: SyntaxNode): string | null {
   if (card.length === 2) parts.push(`[${card[0]}..${card[1]}]`);
 
   const defAttr = slotDefinition.descendantsOfType('default_attribute')[0];
-  const defValue = defAttr?.namedChildren.map((c) => collapse(c.text)).join(' ');
-  if (defValue) parts.push(`= ${defValue}`);
+  if (defAttr && /\(\s*default\s+\?NONE\s*\)/.test(defAttr.text)) {
+    // (default ?NONE): the slot must be given a value when a fact or instance is created
+    parts.push('required');
+  } else {
+    const defValue = defAttr?.namedChildren.map((c) => collapse(c.text)).join(' ');
+    if (defValue && defValue !== '?DERIVE') parts.push(`= ${defValue}`);
+  }
 
   return parts.length > 0 ? parts.join(' ') : null;
 }
@@ -918,12 +800,44 @@ function provenance(entries: SymbolEntry[]): string {
   }
 
   if (node.type === 'defglobal_construct') {
-    const value = entries[0].nameNode.parent?.namedChildren[1];
-    const type = value ? literalType(value) : null;
+    const assignment = entries[0].nameNode.parent;
+    const type = assignment ? globalValueType(assignment.namedChildren.slice(1).filter((c) => c.type !== 'comment_line')) : null;
     return type ? `defglobal · ${type}` : 'defglobal';
   }
 
   return kinds[0] ?? '';
+}
+
+/** CLIPS types of built-ins that always return one kind of value. */
+const RETURN_TYPE_NAMES: Record<string, string> = {
+  multifield: 'MULTIFIELD',
+  integer: 'INTEGER',
+  float: 'FLOAT',
+  string: 'STRING',
+  symbol: 'SYMBOL',
+  boolean: 'SYMBOL'
+};
+
+/**
+ * The type of a defglobal's initial value, as CLIPS's `type` reports it:
+ * several values make a MULTIFIELD, TRUE/FALSE are SYMBOLs and a built-in
+ * call has the type it always returns.
+ *
+ * @param values - The value expressions after `=`.
+ * @returns The type or `null` if unknown.
+ */
+function globalValueType(values: SyntaxNode[]): string | null {
+  if (values.length > 1) return 'MULTIFIELD';
+  const value = values[0];
+  if (!value) return null;
+  if (value.type === 'function_call') {
+    const head = value.namedChildren[0];
+    const entry = head?.type === 'function_name' ? BUILTIN_FUNCTIONS.get(head.text) : undefined;
+    const types = new Set((entry?.return_types ?? []).map((t) => RETURN_TYPE_NAMES[t] ?? '?'));
+    return types.size === 1 && !types.has('?') ? [...types][0] : null;
+  }
+  const literal = literalType(value);
+  return literal === 'BOOLEAN' ? 'SYMBOL' : literal;
 }
 
 /**
@@ -975,13 +889,13 @@ function renderLocal(bindings: SyntaxNode[], table: SymbolTable, reference?: Syn
     lines.push(`${typeSummary} · from ${slotContext.owner.name}.${slotContext.slotName}`);
   }
 
-  // Bound in several patterns: a join, not a rebind.
-  const joinLine = joinConstraint(bindings, primary, table);
+  // Later pattern occurrences test the binding: a join, not a rebind.
+  const readNodes = findLocalReferences(primary);
+  const joinLine = joinConstraint([...bindings, ...readNodes.filter((r) => bindingKind(r) === 'pattern')], primary, table);
   if (joinLine) lines.push(joinLine);
 
   const kind = classifyBinding(primary) + (isMultifieldBinding(primary) ? ' (multifield)' : '');
   const scope = scopeOf(primary);
-  const readNodes = findLocalReferences(primary);
   const footer = [kind];
   if (scope) footer.push(scope);
   if (readNodes.length === 0) {
@@ -1148,6 +1062,9 @@ function classifyBinding(binding: SyntaxNode): string {
   switch (parent?.type) {
     case 'assigned_pattern_CE':
       return 'fact-address binding';
+    case 'regular_parameter':
+    case 'wildcard_parameter':
+    case 'parameter':
     case 'parameter_restriction':
     case 'wildcard_parameter_restriction':
       return 'parameter';
@@ -1246,7 +1163,11 @@ function renderSlot(target: Extract<HoverTarget, { kind: 'slot' }>, context?: Ho
   const where = definedIn([owner], context);
 
   if (!slotDefinition) {
-    return fence(`(slot ${slotName})`) + '\n\n' + italic(`unknown slot of deftemplate ${owner.name}${where}`);
+    // The file belongs to the template, not the slot: "deftemplate item (in `t.clp`) has no slot bogus".
+    const [place, ...notes] = where.split(' · ').slice(1);
+    const at = place ? ` (${place.replace(/^defined /, '')})` : '';
+    const message = `deftemplate ${owner.name}${at} has no slot ${slotName}${notes.map((n) => ` · ${n}`).join('')}`;
+    return fence(`(slot ${slotName})`) + '\n\n' + italic(message);
   }
 
   const keyword = slotDefinition.type === 'multislot_definition' ? 'multislot' : 'slot';

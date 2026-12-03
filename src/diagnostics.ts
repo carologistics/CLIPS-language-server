@@ -10,7 +10,7 @@
 import type { SyntaxNode, Tree } from 'tree-sitter';
 import { Diagnostic, DiagnosticSeverity } from 'vscode-languageserver/node.js';
 import { BUILTIN_FUNCTIONS } from './builtins.js';
-import { BUILTIN_CLASSES, instanceDefinitionClass, isDefclassSuperclassName } from './classes.js';
+import { BUILTIN_CLASSES, classSlots, instanceDefinitionClass, isDefclassSuperclassName } from './classes.js';
 import { externalKey, type DeclarationFileInfo } from './declarations.js';
 import type { LoadCall } from './loads.js';
 import { bareVarName, findLocalDefinitions } from './locals.js';
@@ -41,8 +41,9 @@ import {
 } from './variableChecks.js';
 
 /**
- * Calls whose nested forms aren't calls: `switch`'s `case` and `default`
- * clauses parse as nested calls. Name checks skip everything inside them.
+ * Calls whose direct nested forms aren't calls: `switch`'s `case` and
+ * `default` clauses parse as nested calls. Name checks skip the clauses,
+ * but not the calls inside them.
  */
 const NON_CALL_ARGUMENT_FUNCTIONS = new Set(['switch']);
 
@@ -135,12 +136,28 @@ export function collectSemanticDiagnostics(
   checkRebindTypeConflicts(root, scope, out);
   checkFunctionArity(root, scope, uri, out);
   checkDeffunctionReplacesExternal(table, scope, out);
-  checkMissingRequiredSlots(root, scope, out);
+  checkMissingRequiredSlots(root, scope, out, note);
+  checkFactQueries(root, scope, out, note);
+  checkObjectPatternSlots(root, scope, out);
+  checkGluedKeywords(root, out);
+  checkMisspelledConstructs(root, out);
   checkClassInheritanceCycles(table, out);
   checkVariableShadowing(root, out);
 
+  // A host program can define functions, templates, classes and globals.
+  // Only a generated dump (host.clpd) lists all of them, so without one
+  // an unknown name may still exist at run time.
+  const hostKnown = (context.declarations ?? []).some((f) => f.generated !== null);
+  if (!hostKnown) {
+    for (const d of out) {
+      if (d.severity === DiagnosticSeverity.Error && HOST_DEFINABLE_CODES.has(String(d.code).replace(/^clips\((.*)\)$/, '$1'))) d.severity = DiagnosticSeverity.Warning;
+    }
+  }
   return out;
 }
+
+/** Unknown-name codes for names a host program could define. */
+const HOST_DEFINABLE_CODES = new Set(['function-unknown', 'template-unknown', 'class-unknown', 'global-unknown']);
 
 // Helpers
 
@@ -493,8 +510,13 @@ function checkSlotDefaults(root: SyntaxNode, out: Diagnostic[]): void {
     const c = slotConstraints(inner);
     if (!c.defaultValues || c.defaultValues.length === 0) continue;
     for (const value of c.defaultValues) {
-      if (value.type !== 'constant') continue; // computed
-      reportConstantAgainstSlot(value, c, 'default value', out);
+      // (create$ a b) with constant arguments is as good as a b
+      const head = value.type === 'function_call' ? value.namedChildren[0] : null;
+      const values = head?.type === 'function_name' && head.text === 'create$' ? value.namedChildren.slice(1) : [value];
+      for (const v of values) {
+        if (v.type !== 'constant') continue; // computed
+        reportConstantAgainstSlot(v, c, 'default value', out);
+      }
     }
   }
 }
@@ -533,7 +555,7 @@ function checkPatterns(
         diag(
           headNode,
           `Unknown deftemplate "${templateName}" — no deftemplate with this name in the workspace${note}`,
-          DiagnosticSeverity.Warning,
+          DiagnosticSeverity.Error,
           'template-unknown',
           { data: { kind: 'deftemplate', name: templateName } satisfies UnknownNameData }
         )
@@ -585,7 +607,17 @@ function checkPatterns(
           )
         );
       }
-      if (!c.isMultislot && hasMultiVar) {
+      const fields = slotNode.children.filter((ch) => ch.type === 'constraint');
+      if (!c.isMultislot && fields.length > 1) {
+        out.push(
+          diag(
+            slotNode,
+            `Single-field slot "${slotName}" takes exactly one value, but the pattern has ${fields.length}`,
+            DiagnosticSeverity.Error,
+            'slot-arity-multi-on-single'
+          )
+        );
+      } else if (!c.isMultislot && hasMultiVar) {
         out.push(
           diag(
             slotNode,
@@ -758,7 +790,7 @@ function checkUnknownClasses(
       diag(
         node,
         `Unknown class "${name}" — not defined in the workspace and not a built-in COOL class${note}`,
-        DiagnosticSeverity.Warning,
+        DiagnosticSeverity.Error,
         'class-unknown',
         { data: { kind: 'defclass', name } satisfies UnknownNameData }
       )
@@ -788,6 +820,21 @@ function checkUnknownClasses(
     if (instance.hasError) continue;
     const classSymbol = instanceDefinitionClass(instance)?.firstChild;
     if (classSymbol?.type === 'symbol') report(classSymbol, classSymbol.text);
+  }
+
+  // (defmessage-handler CLASS message ...) ([MSGPSR1])
+  for (const handler of root.descendantsOfType('defmessage_handler_construct')) {
+    if (handler.hasError) continue;
+    const classNode = handler.children.find((c) => c.type === 'name');
+    if (classNode) report(classNode, nameKey(classNode));
+  }
+
+  // (do-for-instance ((?i CLASS)) ...) ([PRNTUTIL1])
+  for (const member of root.descendantsOfType('instance_set_member_template')) {
+    if (member.hasError) continue;
+    for (const child of member.children) {
+      if (child.type === 'name') report(child, nameKey(child));
+    }
   }
 
   for (const object of root.descendantsOfType('object_pattern_CE')) {
@@ -833,7 +880,7 @@ function checkUnknownGlobals(
       diag(
         gv,
         `Unknown global variable "${gv.text}" — no defglobal for it in the workspace${note}`,
-        DiagnosticSeverity.Warning,
+        DiagnosticSeverity.Error,
         'global-unknown',
         { data: { kind: 'defglobal', name: gv.text } satisfies UnknownNameData }
       )
@@ -963,7 +1010,7 @@ function checkGenericCallArguments(root: SyntaxNode, table: SymbolTable, out: Di
 /**
  * Whether a call head may be fact syntax: a direct field of an asserted
  * or deffacts fact (a slot if the template exists, which may be outside
- * the workspace), or anything inside a {@link NON_CALL_ARGUMENT_FUNCTIONS}
+ * the workspace) or a clause of a {@link NON_CALL_ARGUMENT_FUNCTIONS}
  * call.
  *
  * @param functionNameNode - The call head.
@@ -974,13 +1021,10 @@ function isFactRepresentationContext(functionNameNode: SyntaxNode): boolean {
   // =(...) is always a real call.
   if (call?.parent?.type === 'RHS_field' && call.parent.parent?.type === 'ordered_RHS_pattern' && call.parent.firstChild?.type !== '=') return true;
 
-  for (let a: SyntaxNode | null = call; a; a = a.parent) {
-    if (a.type === 'function_call') {
-      const head = a.namedChildren[0];
-      if (head?.type === 'function_name' && NON_CALL_ARGUMENT_FUNCTIONS.has(head.text)) return true;
-    }
-  }
-  return false;
+  // The (case ...) and (default ...) clauses themselves. Calls inside them are real.
+  const outer = call?.parent;
+  const outerHead = outer?.type === 'function_call' ? outer.namedChildren[0] : null;
+  return outerHead?.type === 'function_name' && NON_CALL_ARGUMENT_FUNCTIONS.has(outerHead.text);
 }
 
 /**
@@ -1008,8 +1052,10 @@ function isErrorRecoveryDebris(call: SyntaxNode): boolean {
 }
 
 /**
- * Calls to names that are neither user functions nor known built-ins.
- * Only a warning: the list may miss optional or newer functions.
+ * Calls to names that are neither user functions, known built-ins nor
+ * declared host functions. An error when a generated dump lists the host's
+ * functions (the built-in list covers CLIPS 6.4 and CLIPS refuses such a
+ * call, [EXPRNPSR3]), otherwise a warning (see {@link collectSemanticDiagnostics}).
  *
  * @param root - The document's root.
  * @param table - The lookup scope.
@@ -1051,8 +1097,8 @@ function checkUnknownFunctionCalls(
     out.push(
       diag(
         head,
-        `Unknown function "${head.text}" -- not a user-defined function/method in the workspace, and not one of the ${BUILTIN_FUNCTIONS.size} common built-ins this server recognizes (it may still be a valid CLIPS function not in that list yet)${note}`,
-        DiagnosticSeverity.Warning,
+        `Unknown function "${head.text}" -- not a user-defined function/method in the workspace, and not a CLIPS built-in${note}`,
+        DiagnosticSeverity.Error,
         'function-unknown',
         { data: { kind: 'function', name } satisfies UnknownNameData }
       )
@@ -1087,6 +1133,7 @@ function checkFunctionArity(root: SyntaxNode, table: SymbolTable, uri: string, o
     const candidates = own.length > 0 ? own : deffunctions;
     if (overloads.length === 0) {
       checkHostFunctionArity(call, head, table, out);
+      checkBuiltinArity(call, head, table, out);
       continue;
     }
     if (candidates.length !== 1) continue;
@@ -1150,6 +1197,34 @@ function checkHostFunctionArity(call: SyntaxNode, head: SyntaxNode, table: Symbo
       { relatedInformation: [{ location: { uri: host.uri, range: toRange(host.nameNode) }, message: `(defudf ${host.name} ...)` }] }
     )
   );
+}
+
+/**
+ * Argument counts of built-in calls ([ARGACCES1]), from the counts the
+ * CLIPS sources register. Skipped for host functions of the same name,
+ * qualified calls and calls with multifield arguments, which expand.
+ *
+ * @param call - The call.
+ * @param head - Its `function_name` node.
+ * @param table - The lookup scope.
+ * @param out - Output.
+ */
+function checkBuiltinArity(call: SyntaxNode, head: SyntaxNode, table: SymbolTable, out: Diagnostic[]): void {
+  if (isQualifiedCall(head)) return;
+  const name = functionNameKey(head);
+  const entry = BUILTIN_FUNCTIONS.get(name);
+  if (!entry || table.hostFunctions.has(name) || entry.min_args == null) return;
+  const args = call.namedChildren.slice(1).filter((n) => n.type !== 'comment_line');
+  const multifield = new Set(['multifield_variable', 'multifield_global_variable']);
+  if (args.some((a) => a.type === 'variable' && multifield.has(a.firstChild?.type ?? ''))) return;
+  const low = Number(entry.min_args);
+  const high = entry.max_args == null || entry.max_args === 'UNBOUNDED' ? Infinity : Number(entry.max_args);
+  if (Number.isNaN(low) || Number.isNaN(high) || (args.length >= low && args.length <= high)) return;
+  /** `n argument(s)`. */
+  const plural = (n: number) => `${n} argument${n === 1 ? '' : 's'}`;
+  const expected =
+    low === high ? `exactly ${plural(low)}` : high === Infinity ? `at least ${plural(low)}` : `${low} to ${plural(high)}`;
+  out.push(diag(head, `"${head.text}" expects ${expected}, but this call has ${args.length}`, DiagnosticSeverity.Error, 'function-arity'));
 }
 
 // deffunction-replaces-external
@@ -1228,11 +1303,14 @@ function reportMissingNoneSlots(
  * @param table - The lookup scope.
  * @param out - Output.
  */
-function checkRhsPattern(pattern: SyntaxNode, table: SymbolTable, out: Diagnostic[]): void {
+function checkRhsPattern(pattern: SyntaxNode, table: SymbolTable, out: Diagnostic[], note = ''): void {
   const headNode = pattern.children.find((c) => c.type === 'name');
   if (!headNode) return;
   const template = table.templates.get(nameKey(headNode));
-  if (!template) return;
+  if (!template) {
+    reportSlotSyntaxWithoutTemplate(pattern, headNode, table, out, note);
+    return;
+  }
 
   const setSlots = new Set<string>();
   for (const field of pattern.children) {
@@ -1254,10 +1332,224 @@ function checkRhsPattern(pattern: SyntaxNode, table: SymbolTable, out: Diagnosti
  * @param table - The lookup scope.
  * @param out - Output.
  */
-function checkMissingRequiredSlots(root: SyntaxNode, table: SymbolTable, out: Diagnostic[]): void {
+function checkMissingRequiredSlots(root: SyntaxNode, table: SymbolTable, out: Diagnostic[], note = ''): void {
   for (const pattern of root.descendantsOfType('ordered_RHS_pattern')) {
     if (pattern.hasError) continue;
-    checkRhsPattern(pattern, table, out);
+    checkRhsPattern(pattern, table, out, note);
+  }
+}
+
+/**
+ * An asserted or deffacts fact without a deftemplate whose fields look like
+ * slots: `(point (x 1))` is an ordered fact only if `x` is a function and
+ * CLIPS rejects it otherwise ([EXPRNPSR3]), since the template is missing.
+ *
+ * @param pattern - An `ordered_RHS_pattern`.
+ * @param headNode - Its name.
+ * @param table - The lookup scope.
+ * @param out - Output.
+ * @param note - Appended to unknown-name messages.
+ */
+function reportSlotSyntaxWithoutTemplate(pattern: SyntaxNode, headNode: SyntaxNode, table: SymbolTable, out: Diagnostic[], note: string): void {
+  const name = nameKey(headNode);
+  if (table.externals.has(externalKey('deftemplate', name))) return;
+  const slotLike = pattern.children.some((field) => {
+    if (field.type !== 'RHS_field') return false;
+    const call = field.firstChild; // `=` for =(...), a real call
+    const head = call?.type === 'function_call' ? call.namedChildren[0] : null;
+    if (head?.type !== 'function_name' || isQualifiedCall(head)) return false;
+    const fn = functionNameKey(head);
+    return !table.functionLike.has(fn) && !BUILTIN_FUNCTIONS.has(fn) && !table.hostFunctions.has(fn);
+  });
+  if (!slotLike) return;
+  out.push(
+    diag(
+      headNode,
+      `Unknown deftemplate "${name}" — the fact has slots, but there is no deftemplate with this name in the workspace${note}`,
+      DiagnosticSeverity.Error,
+      'template-unknown',
+      { data: { kind: 'deftemplate', name } satisfies UnknownNameData }
+    )
+  );
+}
+
+/**
+ * Templates named in fact-set queries (`(do-for-fact ((?f t)) ...)`, [PRNTUTIL1])
+ * and slots read through a fact variable (`?f:slot`) that its templates lack.
+ *
+ * @param root - The document's root.
+ * @param table - The lookup scope.
+ * @param out - Output.
+ * @param note - Appended to unknown-name messages.
+ */
+function checkFactQueries(root: SyntaxNode, table: SymbolTable, out: Diagnostic[], note = ''): void {
+  for (const member of root.descendantsOfType('fact_set_member_template')) {
+    if (member.hasError) continue;
+    for (const nameNode of member.children) {
+      if (nameNode.type !== 'name') continue;
+      const name = nameKey(nameNode);
+      if (table.templates.has(name) || table.externals.has(externalKey('deftemplate', name))) continue;
+      // An ordered fact or pattern elsewhere creates an implied deftemplate.
+      if (table.facts.has(name)) continue;
+      out.push(
+        diag(
+          nameNode,
+          `Unknown deftemplate "${name}" — no deftemplate with this name in the workspace${note}`,
+          DiagnosticSeverity.Error,
+          'template-unknown',
+          { data: { kind: 'deftemplate', name } satisfies UnknownNameData }
+        )
+      );
+    }
+  }
+
+  for (const special of root.descendantsOfType('special_variable')) {
+    if (special.hasError) continue;
+    const variable = special.children.find((c) => c.type === 'symbol');
+    const slotNameNode = special.children.find((c) => c.type === 'name');
+    if (!variable || !slotNameNode) continue;
+    const templates = factVariableTemplates(variable, table);
+    if (!templates || templates.length === 0) continue;
+    const slotName = nameKey(slotNameNode);
+    if (templates.some((t) => findSlotDefinition(t.definitionNode, slotName))) continue;
+    const names = templates.map((t) => `"${t.name}"`).join(' or ');
+    out.push(
+      diag(
+        slotNameNode,
+        `deftemplate ${names} has no slot "${slotName}"`,
+        DiagnosticSeverity.Error,
+        'slot-unknown',
+        { data: { kind: 'slot', template: templates[0].name, slot: slotName } satisfies UnknownSlotData }
+      )
+    );
+  }
+}
+
+/**
+ * The templates a fact variable (`?f` in `?f:slot`) is bound to: a fact-set
+ * query member or `?f <- (template ...)`.
+ *
+ * @param variable - The symbol of the variable.
+ * @param table - The lookup scope.
+ * @returns The templates or `null` if any binding is something else or unknown.
+ */
+function factVariableTemplates(variable: SyntaxNode, table: SymbolTable): SymbolEntry[] | null {
+  const templates: SymbolEntry[] = [];
+  const bindings = findLocalDefinitions(variable);
+  if (bindings.length === 0) return null;
+  for (const binding of bindings) {
+    const site = binding.parent;
+    let names: SyntaxNode[] = [];
+    if (site?.type === 'fact_set_member_template') {
+      names = site.children.filter((c) => c.type === 'name');
+    } else if (site?.type === 'assigned_pattern_CE') {
+      const pattern = site.children.find((c) => c.type === 'pattern_CE')?.firstChild;
+      const head = pattern?.children.find((c) => c.type === 'name');
+      if (!head || (pattern?.type !== 'template_pattern_CE' && pattern?.type !== 'ordered_pattern_CE')) return null;
+      names = [head];
+    } else {
+      return null;
+    }
+    for (const n of names) {
+      const t = table.templates.get(nameKey(n));
+      if (!t) return null;
+      templates.push(t);
+    }
+  }
+  return templates;
+}
+
+/**
+ * Keywords glued to more letters, e.g. `(defaultx 1)` or `(deffunctionx f ...)`.
+ * The parser reads them as the keyword plus a separate symbol starting
+ * right after it, so the construct parses, but CLIPS rejects the word.
+ *
+ * @param root - The document's root.
+ * @param out - Output.
+ */
+function checkGluedKeywords(root: SyntaxNode, out: Diagnostic[]): void {
+  const cursor = root.walk();
+  let done = false;
+  while (!done) {
+    // Cheap cursor fields first: building a node for every leaf is slow.
+    const node = !cursor.nodeIsNamed && /^[a-z][a-z-]*$/.test(cursor.nodeType) ? cursor.currentNode : null;
+    if (node && node.childCount === 0 && node.text === node.type) {
+      let next = node.nextSibling;
+      while (next && next.childCount > 0) next = next.firstChild;
+      if (next && next.startIndex === node.endIndex && /^[^\s()";&|~<]/.test(next.text)) {
+        const word = node.text + next.text;
+        const d = diag(node, `Unknown keyword "${word}" — did you mean "${node.text}"?`, DiagnosticSeverity.Error, 'keyword-unknown');
+        d.range = { start: toRange(node).start, end: toRange(next).end };
+        out.push(d);
+      }
+    }
+    if (cursor.gotoFirstChild()) continue;
+    while (!cursor.gotoNextSibling()) {
+      if (!cursor.gotoParent()) {
+        done = true;
+        break;
+      }
+    }
+  }
+}
+
+/** Construct keywords, for misspellings like `(defrulex r ...)`. */
+const CONSTRUCT_KEYWORDS = [
+  'deftemplate', 'defrule', 'deffacts', 'deffunction', 'defgeneric', 'defmethod', 'defclass',
+  'defmessage-handler', 'definstances', 'defmodule', 'defglobal'
+];
+
+/**
+ * A top-level form whose head is a construct keyword with extra characters,
+ * e.g. `(defrulex r ...)`: the parser reads it as a call and reports errors
+ * inside it, while the cause is the keyword ([CSTRCPSR1]).
+ *
+ * @param root - The document's root.
+ * @param out - Output.
+ */
+function checkMisspelledConstructs(root: SyntaxNode, out: Diagnostic[]): void {
+  for (const top of root.children) {
+    const call = top.type === 'function_call' ? top : top.type === 'ERROR' ? top.children.find((c) => c.type === 'function_call') : null;
+    const head = call?.namedChildren[0];
+    if (head?.type !== 'function_name') continue;
+    const word = head.text;
+    const keyword = CONSTRUCT_KEYWORDS.filter((k) => word.startsWith(k) && word !== k).sort((a, b) => b.length - a.length)[0];
+    if (!keyword) continue;
+    out.push(diag(head, `Unknown construct "${word}" — did you mean "${keyword}"?`, DiagnosticSeverity.Error, 'keyword-unknown'));
+  }
+}
+
+/**
+ * Slots in object patterns that no class has, e.g. `(object (is-ax C))`
+ * ([OBJRTBLD2]).
+ *
+ * @param root - The document's root.
+ * @param table - The lookup scope.
+ * @param out - Output.
+ */
+function checkObjectPatternSlots(root: SyntaxNode, table: SymbolTable, out: Diagnostic[]): void {
+  // Declared classes have unknown slots.
+  if ([...table.externals.keys()].some((k) => k.startsWith(externalKey('defclass', '')))) return;
+  let known: Set<string> | null = null;
+  for (const object of root.descendantsOfType('object_pattern_CE')) {
+    if (object.hasError) continue;
+    for (const attr of object.children) {
+      if (attr.type !== 'attribute_constraint') continue;
+      const nameNode = attr.children.find((c) => c.type === 'name');
+      if (!nameNode) continue; // is-a
+      const slotName = nameKey(nameNode);
+      if (slotName === 'name' || slotName === 'is-a') continue; // pattern attributes, not slots
+      known ??= new Set([...table.classes.keys()].flatMap((c) => classSlots(c, table).map((sl) => sl.name)));
+      if (known.has(slotName)) continue;
+      out.push(
+        diag(
+          nameNode,
+          `No class has a slot "${slotName}", so no object can match this pattern`,
+          DiagnosticSeverity.Error,
+          'slot-unknown'
+        )
+      );
+    }
   }
 }
 

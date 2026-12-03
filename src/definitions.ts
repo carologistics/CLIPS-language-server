@@ -19,6 +19,7 @@ import { uriKey } from './uri.js';
  * @param uri - The document's URI.
  * @param position - The position.
  * @param documents - Documents searched for asserts of ordered facts.
+ * @param program - File keys of the program(s) the document belongs to, by load calls.
  * @returns The locations, or `null`.
  */
 export function provideDefinition(
@@ -26,7 +27,8 @@ export function provideDefinition(
   table: SymbolTable,
   uri: string,
   position: Position,
-  documents: Iterable<{ uri: string; tree: Tree }> = [{ uri, tree }]
+  documents: Iterable<{ uri: string; tree: Tree }> = [{ uri, tree }],
+  program?: Set<string>
 ): Location[] | null {
   const target = resolveTarget(tree, table, position);
   if (!target) return null;
@@ -48,9 +50,12 @@ export function provideDefinition(
     }
     case 'builtin':
       return null;
-    case 'hostFunction':
+    case 'hostFunction': {
       // Its defudf line, unless we're on it.
-      return target.host.nameNode.id === target.reference.parent?.id ? null : [toLocation(target.host.uri, target.host.nameNode)];
+      const node = target.host.nameNode;
+      const onIt = node.id === target.reference.id || node.id === target.reference.parent?.id;
+      return onIt ? null : [toLocation(target.host.uri, node)];
+    }
     case 'external': {
       // Its defexternal line, unless we're on it.
       const node = target.external.nameNode;
@@ -59,15 +64,15 @@ export function provideDefinition(
     }
     case 'orderedFact': {
       // Jump to asserts whose literal fields could match: (phase match) is
-      // never created by (assert (phase expand-any)). This file's asserts
-      // first; other files only if this file has none, and never from an
-      // assert itself, since other files are usually unrelated programs.
+      // never created by (assert (phase expand-any)). Asserts in this file's
+      // program come first. Other files only count if there are none and
+      // never from an assert itself.
       const pattern = target.reference.parent;
       const fromAssert = pattern?.type === 'ordered_RHS_pattern';
       const here: Location[] = [];
       const elsewhere: Location[] = [];
       for (const doc of documents) {
-        const own = uriKey(doc.uri) === uriKey(uri);
+        const own = uriKey(doc.uri) === uriKey(uri) || !!program?.has(uriKey(doc.uri));
         for (const site of orderedFactSites(target.name, doc.tree.rootNode)) {
           if (site.id === target.reference.id) continue;
           if (pattern && site.parent && !orderedFieldsCompatible(pattern, site.parent)) continue;

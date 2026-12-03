@@ -195,7 +195,7 @@ try {
   await check('deffacts pattern head', '(deffacts d (|', ['sensor', 'alarm'], ['printout']);
   await check('deffacts slots', '(deffacts d (sensor (|', ['id', 'status']);
   await check('fact-query set template', '(deffunction g () (do-for-all-facts ((?f |', ['sensor', 'alarm']);
-  await check('defclass is-a: user and built-in classes', '(defclass Square (is-a |', ['Shape', 'USER', 'OBJECT'], ['sensor']);
+  await check('defclass is-a: user classes, USER and OBJECT, no primitive classes', '(defclass Square (is-a |', ['Shape', 'USER', 'OBJECT'], ['sensor', 'INTEGER', 'PRIMITIVE', 'INSTANCE-NAME']);
   await check('defmethod restriction type', '(defmethod area ((?s |', ['Shape', 'INTEGER']);
   await check('definstances class after "of"', '(definstances i ([s1] of |', ['Shape']);
   // A method can overload a built-in, but not a deffunction ([GENRCPSR5]).
@@ -311,10 +311,16 @@ try {
   const xyz = typing.find((i) => i.label === '?xyz');
   assert('replace range includes the variable sigil', xyz?.textEdit?.range.end.character - xyz?.textEdit?.range.start.character === 3, JSON.stringify(xyz?.textEdit));
   const head = await complete('(defrule r (sensor (id ?x)) => (|');
-  /** Sort text of an item at the call head. */
+  /** Sort text of an item at the call head, where defs.clp isn't loaded. */
   const order = (label) => head.find((i) => i.label === label)?.sortText ?? '';
-  assert('user functions sort before built-ins', order('helper') < order('printout'), `${order('helper')} vs ${order('printout')}`);
-  assert('inside a rule, user functions sort before keywords', order('helper') < order('if'), `${order('helper')} vs ${order('if')}`);
+  assert('unlinked file: user functions sort after built-ins and keywords',
+    order('helper') > order('printout') && order('helper') > order('if'),
+    `${order('helper')} vs ${order('printout')} / ${order('if')}`);
+  const linkedHead = await complete('(load "defs.clp")\n(defrule r (sensor (id ?x)) => (|');
+  /** Sort text of an item at the call head, where defs.clp is loaded. */
+  const linkedOrder = (label) => linkedHead.find((i) => i.label === label)?.sortText ?? '';
+  assert('linked file: user functions sort before built-ins', linkedOrder('helper') < linkedOrder('printout'), `${linkedOrder('helper')} vs ${linkedOrder('printout')}`);
+  assert('linked file: inside a rule, user functions sort before keywords', linkedOrder('helper') < linkedOrder('if'), `${linkedOrder('helper')} vs ${linkedOrder('if')}`);
   const top = await complete('(|');
   /** Sort text of an item at the top level. */
   const topOrder = (label) => top.find((i) => i.label === label)?.sortText ?? '';
@@ -391,17 +397,17 @@ try {
     assert(label, pass, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(got)}`);
   }
 
-  await checkSnippet('construct skeleton, closing the open paren', '(|', 'defrule', 'defrule ${1:name}\n  ${2:pattern}\n  =>\n  $0)');
-  await checkSnippet('construct skeleton, paren already auto-closed', '(|)', 'defrule', 'defrule ${1:name}\n  ${2:pattern}\n  =>\n  $0');
+  await checkSnippet('construct skeleton, closing the open paren on its own line', '(|', 'defrule', 'defrule ${1:name}\n  ${2:pattern}\n  =>\n  ${3:action}$0\n)');
+  await checkSnippet('construct skeleton, auto-closed paren moves to its own line', '(|)', 'defrule', 'defrule ${1:name}\n  ${2:pattern}\n  =>\n  ${3:action}$0\n');
   await checkSnippet('built-in call: required arguments from the manual', '(defrule r => (mo|', 'mod', 'mod ${1:numeric-expression} ${2:numeric-expression}$0)');
   await checkSnippet('built-in call: syntax wrapped over two lines', '(defrule r => (sub-s|))', 'sub-string', 'sub-string ${1:integer-expression} ${2:integer-expression} ${3:string-expression}$0');
   await checkSnippet('built-in call: optional and repeated arguments are left out', '(defrule r => (printo|', 'printout', 'printout ${1:logical-name}$0)');
-  await checkSnippet('special form with a literal $ escaped', '(defrule r => (progn|', 'progn$', 'progn\\$ (?${1:item} ${2:list})\n  $0)');
+  await checkSnippet('special form with a literal $ escaped, lined up under its (', '(defrule r => (progn|', 'progn$', `progn\\$ (?\${1:item} \${2:list})\n${' '.repeat(14)}  \${3:action}$0\n${' '.repeat(14)})`);
   await checkSnippet('bind: variable with its ? and a value', '(defrule r => (bin|', 'bind', 'bind ?${1:var} ${2:value}$0)');
   await checkSnippet('assert: a fact in parens, not the grammar name', '(defrule r => (asse|', 'assert', 'assert (${1:fact})$0)');
   await checkSnippet('make-instance: name and class', '(defrule r => (make-i|', 'make-instance', 'make-instance [${1:name}] of ${2:class}$0)');
-  await checkSnippet('switch clause snippet', '(defrule r => (switch ?x (ca|', 'case', 'case ${1:value} then\n  $0)');
-  await checkSnippet('top-level construct written with its paren', 'defr|', 'defrule', '(defrule ${1:name}\n  ${2:pattern}\n  =>\n  $0)');
+  await checkSnippet('switch clause snippet, lined up under its (', '(defrule r => (switch ?x (ca|', 'case', `case \${1:value} then\n${' '.repeat(25)}  \${2:action}$0\n${' '.repeat(25)})`);
+  await checkSnippet('top-level construct written with its paren', 'defr|', 'defrule', '(defrule ${1:name}\n  ${2:pattern}\n  =>\n  ${3:action}$0\n)');
   await checkSnippet('user deffunction: its parameters', '(defrule r => (hel|', 'helper', 'helper ${1:?a}$0)');
   await checkSnippet('slot of an asserted fact', '(defrule r => (assert (sensor (|', 'id', 'id $0)');
   await checkSnippet('slot, paren already auto-closed', '(defrule r => (assert (sensor (|))))', 'id', 'id $0');

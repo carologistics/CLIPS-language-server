@@ -99,7 +99,7 @@ function rangeText(src, range) {
  * @returns The promise.
  */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Long enough for indexing plus the server's 250 ms revalidation debounce. */
+/** Long enough for indexing and the server's re-checks of other files. */
 const SETTLE_MS = 700;
 
 /** A file that is never opened and has a problem of its own, for the diagnostics-scope checks. */

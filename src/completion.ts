@@ -12,6 +12,7 @@ import Parser, { type SyntaxNode, type Tree } from 'tree-sitter';
 import {
   CompletionItemKind,
   InsertTextFormat,
+  InsertTextMode,
   MarkupKind,
   type CompletionItem,
   type Position,
@@ -53,7 +54,10 @@ import {
   keywordSnippet,
   nameSnippet,
   slotSnippet,
-  switchClauseSnippet
+  switchClauseSnippet,
+  variantSnippet,
+  VARIANT_SNIPPETS,
+  type SnippetLayout
 } from './snippets.js';
 import { nameKey, type NameUse, type SymbolEntry, type SymbolTable } from './symbolTable.js';
 import { displayName, uriKey } from './uri.js';
@@ -70,8 +74,12 @@ const WORD_CHAR = /[A-Za-z0-9_\-/+$*#'%<>=?]/;
 /** Lookaheads this large only occur in the error state and say nothing. */
 const GENERIC_LOOKAHEAD_SIZE = 100;
 
-/** Sort groups, lowest first. Construct keywords come first at the head of a top-level form. */
-const GROUP = { construct: '0', local: '1', thisFile: '2', otherFile: '3', builtin: '4', keyword: '5' } as const;
+/**
+ * Sort groups, lowest first. Construct keywords come first at the head of a
+ * top-level form. Host-program names follow the keywords. Constructs of
+ * files that no load links to the document come last.
+ */
+const GROUP = { construct: '0', local: '1', thisFile: '2', otherFile: '3', builtin: '4', keyword: '5', host: '6', unlinked: '7' } as const;
 
 /** Options from client capabilities and settings. */
 export interface CompletionOptions {
@@ -79,6 +87,8 @@ export interface CompletionOptions {
   snippets: boolean;
   /** No load links the document to other files; their items say so. */
   unlinked?: boolean;
+  /** The known files of the document's program if its load graph is incomplete. Other files rank last. */
+  linked?: Set<string>;
 }
 
 /**
@@ -200,6 +210,26 @@ function formIsClosed(text: string, topStart: number): boolean {
 }
 
 /**
+ * Layout of a snippet after the `(` at `paren`: the spaces from the end
+ * of the line's indentation to the `(` and whether a `)` follows the
+ * cursor on the same line.
+ *
+ * @param text - The document text.
+ * @param paren - Offset of the `(` (or where it will be inserted).
+ * @param offset - The cursor offset.
+ * @returns The layout.
+ */
+function snippetLayout(text: string, paren: number, offset: number): SnippetLayout {
+  let lineStart = paren;
+  while (lineStart > 0 && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') lineStart--;
+  let indentEnd = lineStart;
+  while (indentEnd < paren && (text[indentEnd] === ' ' || text[indentEnd] === '\t')) indentEnd++;
+  let after = offset;
+  while (after < text.length && WORD_CHAR.test(text[after])) after++;
+  return { indent: ' '.repeat(paren - indentEnd), parenFollows: /^[ \t]*\)/.test(text.slice(after, after + 80)) };
+}
+
+/**
  * Whether only blanks follow the word, then `)` or a line end, so a snippet won't duplicate arguments.
  *
  * @param text - The document text.
@@ -273,8 +303,11 @@ type Context =
   /** Unknown position: everything that might fit (`at` is `null` when there are no variables). */
   | { kind: 'fallback'; at: SyntaxNode | null; scope: SyntaxNode | null };
 
-/** Which classes fit: any, those `make-instance` accepts, or those an object pattern can match. */
-type ClassPurpose = 'any' | 'instantiable' | 'matchable';
+/**
+ * Which classes fit: any, those `make-instance` accepts, those an object
+ * pattern can match or a defclass superclass (no primitive classes).
+ */
+type ClassPurpose = 'any' | 'instantiable' | 'matchable' | 'superclass';
 
 /**
  * Whether a constant is a value directly in an LHS pattern, where CLIPS rejects globals.
@@ -547,7 +580,7 @@ function classifyName(nameNode: SyntaxNode, scope: SymbolTable, keywordOnly: boo
       return { kind: 'classSlot', classes: referent.classes, inParens: false, objectPattern: false };
     }
     case 'defclass_construct':
-      return isDefclassSuperclassName(nameNode, context) ? { kind: 'class', purpose: 'any' } : { kind: 'none' };
+      return isDefclassSuperclassName(nameNode, context) ? { kind: 'class', purpose: 'superclass' } : { kind: 'none' };
     case 'defmessage_handler_construct':
       return isFirstName ? { kind: 'class', purpose: 'any' } : { kind: 'none' };
     case 'defmethod_construct':
@@ -580,6 +613,8 @@ function allowedValues(slotDefinition: SyntaxNode | null): string[] {
 interface SnippetPlan {
   /** Whether to add the closing paren. */
   close: boolean;
+  /** Indentation and what follows, for snippets of several lines. */
+  layout: SnippetLayout;
 }
 
 /** Collects items; the first per label wins. */
@@ -587,11 +622,37 @@ class Items {
   /** Items by label. */
   private readonly byLabel = new Map<string, CompletionItem>();
 
-  /** @param unlinked - See {@link CompletionOptions.unlinked}. */
+  /**
+   * @param unlinked - See {@link CompletionOptions.unlinked}.
+   * @param linked - See {@link CompletionOptions.linked}.
+   */
   constructor(
     private readonly range: Range,
-    readonly unlinked = false
+    readonly unlinked = false,
+    private readonly linked?: Set<string>
   ) {}
+
+  /**
+   * Whether a file's items rank last.
+   *
+   * @param uri - The defining file.
+   * @returns The note for its detail or `null` if it ranks normally.
+   */
+  unlinkedNote(uri: string): string | null {
+    if (this.unlinked) return ' (not linked by any load)';
+    return this.linked && !this.linked.has(uriKey(uri)) ? ' (no known load)' : null;
+  }
+
+  /**
+   * The sort group of an item.
+   *
+   * @param label - The label.
+   * @returns The group or `null` if there is no such item.
+   */
+  groupOf(label: string): string | null {
+    const sortText = this.byLabel.get(label)?.sortText;
+    return sortText ? sortText.slice(0, sortText.length - label.length) : null;
+  }
 
   /**
    * Adds an item unless one with the same label exists.
@@ -614,6 +675,8 @@ class Items {
       data
     };
     if (snippet) item.insertTextFormat = InsertTextFormat.Snippet;
+    // The editor indents new lines like the current line and the snippet adds the rest.
+    if (snippet?.includes('\n')) item.insertTextMode = InsertTextMode.adjustIndentation;
     this.byLabel.set(label, item);
   }
 
@@ -638,9 +701,10 @@ class Items {
 function where(entry: SymbolEntry, uri: string, items: Items): { group: string; suffix: string } {
   if (uriKey(entry.uri) === uriKey(uri)) return { group: GROUP.thisFile, suffix: '' };
   // The host program defines it: no load chain is involved.
-  if (isDeclarationFile(entry.uri)) return { group: GROUP.otherFile, suffix: ` · ${displayName(entry.uri)} (host program)` };
-  const note = items.unlinked ? ' (not linked by any load)' : '';
-  return { group: GROUP.otherFile, suffix: ` · ${displayName(entry.uri)}${note}` };
+  if (isDeclarationFile(entry.uri)) return { group: GROUP.host, suffix: ` · ${displayName(entry.uri)} (host program)` };
+  const note = items.unlinkedNote(entry.uri);
+  if (note) return { group: GROUP.unlinked, suffix: ` · ${displayName(entry.uri)}${note}` };
+  return { group: GROUP.otherFile, suffix: ` · ${displayName(entry.uri)}` };
 }
 
 /**
@@ -681,7 +745,7 @@ function addExternals(
     if (external.kind !== kind) continue;
     const defined = kind === 'deftemplate' ? scope.templates : kind === 'defclass' ? scope.classes : scope.globals;
     if (defined.has(external.name)) continue;
-    items.add(label(external.name), itemKind, GROUP.otherFile, `${kind} (name only) · ${displayName(external.uri)} (host program)`, {
+    items.add(label(external.name), itemKind, GROUP.host, `${kind} (name only) · ${displayName(external.uri)} (host program)`, {
       uri,
       type: 'external',
       kind,
@@ -704,6 +768,7 @@ function addClasses(items: Items, scope: SymbolTable, uri: string, purpose: Clas
   /** Whether a class fits `purpose`. */
   const fits = (name: string): boolean =>
     purpose === 'any' ||
+    purpose === 'superclass' ||
     (purpose === 'instantiable' ? isConcreteClass(name, scope) : isMatchableClass(name, scope));
   for (const [name, entry] of scope.classes) {
     if (!fits(name)) continue;
@@ -715,6 +780,7 @@ function addClasses(items: Items, scope: SymbolTable, uri: string, purpose: Clas
   if (purpose === 'instantiable') return;
   for (const name of BUILTIN_CLASSES) {
     if (purpose === 'matchable' && !((name === 'USER' || name === 'OBJECT') && fits(name))) continue;
+    if (purpose === 'superclass' && name !== 'USER' && name !== 'OBJECT') continue;
     items.add(name, CompletionItemKind.Class, GROUP.builtin, 'built-in class');
   }
 }
@@ -737,7 +803,8 @@ function addOrderedFacts(items: Items, scope: SymbolTable, uri: string, typing: 
 }
 
 /**
- * This file's group if the name is used here.
+ * This file's group if the name is used here, otherwise the group of other
+ * files or the last group if no load links those files.
  *
  * @param uses - The name's occurrences.
  * @param uri - The document being completed.
@@ -745,7 +812,8 @@ function addOrderedFacts(items: Items, scope: SymbolTable, uri: string, typing: 
  * @returns The sort group.
  */
 function useGroup(uses: NameUse[], uri: string, items: Items): string {
-  return uses.some((u) => uriKey(u.uri) === uriKey(uri)) ? GROUP.thisFile : GROUP.otherFile;
+  if (uses.some((u) => uriKey(u.uri) === uriKey(uri))) return GROUP.thisFile;
+  return uses.some((u) => !items.unlinkedNote(u.uri)) ? GROUP.otherFile : GROUP.unlinked;
 }
 
 /**
@@ -758,7 +826,8 @@ function useGroup(uses: NameUse[], uri: string, items: Items): string {
  */
 function useSuffix(uses: NameUse[], uri: string, items: Items): string {
   if (uses.some((u) => uriKey(u.uri) === uriKey(uri))) return '';
-  return ` · ${displayName(uses[0].uri)}${items.unlinked ? ' (not linked by any load)' : ''}`;
+  const use = uses.find((u) => !items.unlinkedNote(u.uri)) ?? uses[0];
+  return ` · ${displayName(use.uri)}${items.unlinkedNote(use.uri) ?? ''}`;
 }
 
 /**
@@ -872,13 +941,13 @@ function addFunctions(items: Items, scope: SymbolTable, uri: string, plan: Snipp
   }
   for (const [name, entry] of BUILTIN_FUNCTIONS) {
     const detail = entry.syntax?.split('\n')[0] ?? 'built-in function';
-    const snippet = plan ? builtinSnippet(name, entry, plan.close) : null;
+    const snippet = plan ? builtinSnippet(name, entry, plan.close, plan.layout) : null;
     items.add(name, CompletionItemKind.Function, GROUP.builtin, detail, { uri, type: 'builtin', name }, snippet);
   }
   for (const [name, host] of scope.hostFunctions) {
     const detail = `${host.signature.syntax ?? `(${name} ...)`} · host function`;
     const snippet = !plan ? null : host.signature.syntax ? builtinSnippet(name, host.signature, plan.close) : nameSnippet(name, plan.close);
-    items.add(name, CompletionItemKind.Function, GROUP.otherFile, detail, { uri, type: 'host', name }, snippet);
+    items.add(name, CompletionItemKind.Function, GROUP.host, detail, { uri, type: 'host', name }, snippet);
   }
 }
 
@@ -1029,7 +1098,14 @@ function addValues(items: Items, values: string[]): void {
  */
 function addKeywords(items: Items, keywords: string[], plan: SnippetPlan | null, group: string = GROUP.keyword): void {
   for (const keyword of keywords) {
-    items.add(keyword, CompletionItemKind.Keyword, group, undefined, undefined, plan ? keywordSnippet(keyword, plan.close) : null);
+    items.add(keyword, CompletionItemKind.Keyword, group, undefined, undefined, plan ? keywordSnippet(keyword, plan.close, plan.layout) : null);
+  }
+  if (!plan) return;
+  for (const variant of VARIANT_SNIPPETS) {
+    // Sorted right after its keyword: same group and the label extends it.
+    const keywordGroup = items.groupOf(variant.keyword);
+    if (keywordGroup === null) continue;
+    items.add(variant.label, CompletionItemKind.Snippet, keywordGroup, undefined, undefined, variantSnippet(variant.body, plan.close, plan.layout));
   }
 }
 
@@ -1100,7 +1176,7 @@ export function provideCompletion(
     start: { line: position.line, character: position.character - word.length },
     end: position
   };
-  const items = new Items(range, options.unlinked);
+  const items = new Items(range, options.unlinked, options.linked);
 
   if (sigil === 'global') {
     addGlobals(items, scope, uri);
@@ -1110,7 +1186,7 @@ export function provideCompletion(
   // An existing instance name after `[`, but not a new one in ([new] of C).
   if (text[wordStart - 1] === '[') {
     if (/\(\s*$/.test(text.slice(Math.max(0, wordStart - 40), wordStart - 1))) return [];
-    const bracketed = new Items({ start: { line: position.line, character: range.start.character - 1 }, end: position }, options.unlinked);
+    const bracketed = new Items({ start: { line: position.line, character: range.start.character - 1 }, end: position }, options.unlinked, options.linked);
     addInstanceNames(bracketed, scope, uri);
     return bracketed.list();
   }
@@ -1122,7 +1198,7 @@ export function provideCompletion(
     const top = parseText(`(${MARKER})`);
     for (const keyword of lookahead(leafAt(top, 1).parseState)?.keywords ?? []) {
       if (!CONSTRUCT_START.test(`(${keyword} `)) continue;
-      const body = options.snippets ? keywordSnippet(keyword, true) : null;
+      const body = options.snippets ? keywordSnippet(keyword, true, snippetLayout(text, wordStart, offset)) : null;
       items.add(keyword, CompletionItemKind.Snippet, GROUP.construct, `(${keyword} ...)`, undefined, body ? `(${body}` : `(${keyword}`);
     }
     return items.list();
@@ -1153,7 +1229,9 @@ export function provideCompletion(
   // Snippets only where the word opens its own form and nothing follows yet.
   const opensForm = text[wordStart - 1] === '(';
   const plan: SnippetPlan | null =
-    options.snippets && opensForm && nothingFollows(text, offset) ? { close: !formIsClosed(text, topStart) } : null;
+    options.snippets && opensForm && nothingFollows(text, offset)
+      ? { close: !formIsClosed(text, topStart), layout: snippetLayout(text, wordStart - 1, offset) }
+      : null;
 
   switch (context.kind) {
     case 'none':
@@ -1165,7 +1243,8 @@ export function provideCompletion(
       break;
     case 'callHead':
       addFunctions(items, scope, uri, plan);
-      addKeywords(items, keywords, plan, depth === 1 ? GROUP.construct : GROUP.keyword);
+      // Constructs only start at the top level, not inside a function body.
+      addKeywords(items, depth === 1 ? keywords : keywords.filter((k) => !CONSTRUCT_START.test(`(${k} `)), plan, depth === 1 ? GROUP.construct : GROUP.keyword);
       break;
     case 'patternHead':
       addTemplates(items, scope, uri);
@@ -1212,7 +1291,7 @@ export function provideCompletion(
       break;
     case 'switchClause':
       for (const clause of ['case', 'default'] as const) {
-        items.add(clause, CompletionItemKind.Keyword, GROUP.keyword, undefined, undefined, plan ? switchClauseSnippet(clause, plan.close) : null);
+        items.add(clause, CompletionItemKind.Keyword, GROUP.keyword, undefined, undefined, plan ? switchClauseSnippet(clause, plan.close, plan.layout) : null);
       }
       break;
     case 'keywords':

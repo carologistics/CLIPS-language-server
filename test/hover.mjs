@@ -112,6 +112,11 @@ const src = `(deftemplate sensor "a hardware temperature reading"
   =>
   (send [crate-9] print)
   (send [nowhere] print))
+
+(defrule slot-typo
+  ?s <- (gauge)
+  =>
+  (printout t ?s:bogus crlf))
 `;
 
 /**
@@ -197,6 +202,7 @@ try {
     return connection.sendRequest('textDocument/hover', { textDocument: { uri }, position: pos });
   }
 
+  check('unknown slot names the template as its owner', await hover(position('bogus')), ['deftemplate gauge has no slot bogus']);
   check('deftemplate reference (sensor in LHS pattern head)',
     await hover(position('sensor', 1)),
     ['(deftemplate sensor)', 'a hardware temperature reading', '(slot id)', '(multislot samples)']);
@@ -288,7 +294,7 @@ try {
   check('LHS pattern-bound local: inferred slot type + cross-pattern join + read count',
     await hover(position('?sid', 0)),
     ['?sid', 'type INTEGER', 'from sensor.id', 'also constrains `reading.id`',
-     'pattern-bound', 'defrule check', '2 reads']);
+     'pattern-bound', 'defrule check', '3 reads']);
 
   check('multifield parameter is flagged (multifield) with a read count',
     await hover(position('$?rest', 0)),

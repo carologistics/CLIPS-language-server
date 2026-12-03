@@ -18,6 +18,10 @@ Type codes (PopulateRestriction in exprnpsr.c):
     f fact-address  i instance-address  e external-address  v void
     b boolean  * any
 
+Calls inside #if blocks that the default flags of setup.h switch off
+(e.g. #if DEVELOPER) are skipped, so the data matches a standard build.
+A condition with a name setup.h gives no default for is kept.
+
 Usage:
     python3 extract_source_signatures.py <clips_core_source_dir> <output.json> [<original_zip_path>]
 
@@ -203,20 +207,115 @@ def hash_file(path):
     }
 
 
-def extract(source_dir):
-    """Read every AddUDF call in the source directory's .c files.
+DEFAULT_RE = re.compile(r'#ifndef\s+(\w+)\s*\n\s*#define\s+\1\s+(\d+)')
+DIRECTIVE_RE = re.compile(r'\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)')
+CONDITION_TOKEN_RE = re.compile(r'\s*(defined|\w+|&&|\|\||!|\(|\))')
+
+
+def read_flag_defaults(source_dir):
+    """The default of every flag setup.h sets with #ifndef X / #define X <n>.
 
     Args:
         source_dir: The core source directory.
 
     Returns:
-        {name: record}; the first registration of a name wins.
+        {flag: int}.
     """
-    records = {}
+    text = open(os.path.join(source_dir, "setup.h"), encoding="utf-8", errors="ignore").read()
+    return {name: int(value) for name, value in DEFAULT_RE.findall(text)}
+
+
+def evaluate_condition(condition, flags):
+    """Value of an #if condition under the default flags.
+
+    Args:
+        condition: The text after #if or #elif.
+        flags: {flag: int} from read_flag_defaults.
+
+    Returns:
+        True or False; None if it uses a name without a default.
+    """
+    condition = re.sub(r'/\*.*?\*/|//.*', '', condition)
+    python = []
+    for token in CONDITION_TOKEN_RE.findall(condition):
+        if token == "defined":
+            python.append("True and")  # flags with a default are always defined
+        elif token in ("&&", "||", "!"):
+            python.append({"&&": "and", "||": "or", "!": "not"}[token])
+        elif token in ("(", ")") or token.isdigit():
+            python.append(token)
+        elif token in flags:
+            python.append(str(flags[token]))
+        else:
+            return None
+    try:
+        return bool(eval(" ".join(python)))
+    except SyntaxError:
+        return None
+
+
+def switched_off_ranges(text, flags):
+    """Character ranges of the #if blocks that the default flags switch off.
+
+    Args:
+        text: A .c file's text.
+        flags: {flag: int} from read_flag_defaults.
+
+    Returns:
+        [(start, end)] offsets.
+    """
+    ranges, stack, offset = [], [], 0  # stack: [value, any earlier branch taken, start]
+    lines = text.replace("\\\n", "  ").split("\n")  # same length: offsets stay valid
+    for line in lines:
+        m = DIRECTIVE_RE.match(line)
+        if m:
+            kind, rest = m.groups()
+            if kind in ("if", "ifdef", "ifndef"):
+                name = rest.split()[0] if rest.split() else ""
+                value = (evaluate_condition(rest, flags) if kind == "if"
+                         else (name in flags or None) if kind == "ifdef"
+                         else (False if name in flags else None))
+                stack.append([value, value, offset])
+            elif stack and kind in ("elif", "else"):
+                frame = stack[-1]
+                if frame[0] is False:
+                    ranges.append((frame[2], offset))
+                taken = frame[1]
+                value = evaluate_condition(rest, flags) if kind == "elif" else True
+                if taken is True or value is False:
+                    value = False
+                elif taken is None:
+                    value = None
+                frame[:] = [value, True if value else (None if None in (taken, value) else False), offset]
+            elif stack and kind == "endif":
+                frame = stack.pop()
+                if frame[0] is False:
+                    ranges.append((frame[2], offset))
+        offset += len(line) + 1
+    return ranges
+
+
+def extract(source_dir):
+    """Read every AddUDF call in the source directory's .c files that a
+    standard build compiles (see switched_off_ranges).
+
+    Args:
+        source_dir: The core source directory.
+
+    Returns:
+        ({name: record}, [names skipped as switched off]); the first
+        registration of a name wins.
+    """
+    records, skipped = {}, []
+    flags = read_flag_defaults(source_dir)
     for path in glob.glob(os.path.join(source_dir, "*.c")):
         text = open(path, encoding="utf-8", errors="ignore").read()
+        off = switched_off_ranges(text, flags)
         for m in ADDUDF_RE.finditer(text):
             name, ret, min_args, max_args, restriction = m.groups()
+            if any(start <= m.start() < end for start, end in off):
+                skipped.append(name)
+                continue  # not in a standard build
             if name.startswith("("):
                 continue  # internal pseudo-functions, not real built-ins
             if name in records:
@@ -233,7 +332,7 @@ def extract(source_dir):
                 "syntax": synthesize_syntax(name, min_args, max_args, restriction),
                 "source_file": os.path.basename(path),
             }
-    return records
+    return records, sorted(set(skipped) - set(records))  # some names have a variant per build
 
 
 def main():
@@ -245,7 +344,7 @@ def main():
     source_dir, out_path = sys.argv[1], sys.argv[2]
     zip_path = sys.argv[3] if len(sys.argv) == 4 else None
 
-    records = extract(source_dir)
+    records, skipped = extract(source_dir)
 
     meta = {"clips_version": read_clips_version(source_dir)}
     if zip_path:
@@ -257,6 +356,7 @@ def main():
         json.dump(output, f, indent=2)
 
     print(f"Extracted {len(records)} built-in signature(s) -> {out_path}")
+    print(f"  Skipped {len(skipped)} not in a standard build: {', '.join(skipped)}")
     print(f"  CLIPS version: {meta['clips_version']}")
     if zip_path:
         print(f"  Source archive SHA-256: {meta['source_archive']['sha256']}")

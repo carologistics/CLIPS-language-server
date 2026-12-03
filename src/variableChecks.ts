@@ -6,7 +6,7 @@
 
 import type { SyntaxNode } from 'tree-sitter';
 import { DiagnosticSeverity, DiagnosticTag, type Diagnostic } from 'vscode-languageserver/node.js';
-import { bareVarName, bindingBody, bindingKind, findLocalReferences, scopeBindingSites } from './locals.js';
+import { bareVarName, bindingBody, bindingKind, findLocalDefinitions, findLocalReferences, scopeBindingSites, scopeReadCounts } from './locals.js';
 import { diag, relatedAt } from './lsp.js';
 import { enclosingLhsSlot, resolveTemplateSlot, slotConstraints } from './slots.js';
 import type { SymbolTable } from './symbolTable.js';
@@ -123,7 +123,7 @@ function checkUnboundReads(
           elsewhere
             ? `Unbound variable ${read.text} — ?${name} only exists inside the ${confinedFormName(elsewhere.body)} on line ${elsewhere.body.startPosition.row + 1}`
             : `Unbound variable ${read.text} — ${unboundHint}`,
-          DiagnosticSeverity.Warning,
+          DiagnosticSeverity.Error,
           'variable-unbound'
         )
       );
@@ -246,7 +246,7 @@ export function checkRuleVariables(root: SyntaxNode, out: Diagnostic[]): void {
             diag(
               v,
               `Unbound variable ${v.text} in a pattern constraint — no LHS pattern binds it`,
-              DiagnosticSeverity.Warning,
+              DiagnosticSeverity.Error,
               'variable-unbound'
             )
           );
@@ -259,9 +259,19 @@ export function checkRuleVariables(root: SyntaxNode, out: Diagnostic[]): void {
     // A variable bound only inside not/exists and used outside it.
     for (const [name, binding] of lhs) {
       if (binding.hasPositive || binding.negativeCEs.size === 0) continue;
+      // An RHS `bind` makes a new variable of that name from there on.
+      const rebound = Math.min(
+        ...actions.flatMap((a) =>
+          a
+            .descendantsOfType(VAR_TYPES)
+            .filter((v) => bareVarName(v.text) === name && isAssignmentBinding(v) && bindingVerb(v) === 'bind')
+            .map((v) => v.startIndex)
+        )
+      );
       for (const v of rule.descendantsOfType(VAR_TYPES)) {
         if (bareVarName(v.text) !== name) continue;
         if (binding.nodes.some((b) => b.id === v.id)) continue;
+        if (v.startIndex >= rebound) continue;
         let insideOwnCE = false;
         for (let a = v.parent; a && a.id !== rule.id; a = a.parent) {
           if (binding.negativeCEs.has(a.id)) {
@@ -430,29 +440,31 @@ export function checkVariableUsedBeforeBound(root: SyntaxNode, out: Diagnostic[]
 // variable-unused-pattern
 
 /**
- * Pattern variables never used elsewhere. A separate code from
- * `variable-unused`, since these are common and often intended.
+ * Pattern variables (`?x`, `$?x`) and fact addresses (`?f <-`) never used
+ * elsewhere in the rule. A separate code from `variable-unused`, since
+ * these are common and often intended.
  *
  * @param root - The document's root.
  * @param out - Output.
  */
 export function checkUnusedPatternVariables(root: SyntaxNode, out: Diagnostic[]): void {
-  for (const scope of root.descendantsOfType([
-    'defrule_body',
-    'deffunction_construct',
-    'defmethod_construct',
-    'defmessage_handler_construct'
-  ])) {
+  for (const scope of root.descendantsOfType('defrule_body')) {
     if (scope.hasError) continue;
-    for (const [, sites] of scopeBindingSites(scope)) {
-      if (sites.length !== 1) continue; // a join is a use
-      const binding = sites[0];
-      if (binding.parent?.type !== 'term') continue;
-      if (findLocalReferences(binding).length > 0) continue;
+    const reads = scopeReadCounts(scope);
+    for (const binding of scope.descendantsOfType(VAR_TYPES)) {
+      const kind = bindingKind(binding);
+      if (kind !== 'pattern' && kind !== 'fact-address') continue;
+      if (!bareVarName(binding.text)) continue; // ? and $? wildcards
+      // Not the first occurrence (a join) or used elsewhere.
+      if ((reads.get(binding.id) ?? 0) > 0) continue;
+      const defs = findLocalDefinitions(binding);
+      if (defs.length !== 1 || defs[0].id !== binding.id) continue;
       out.push(
         diag(
           binding,
-          `Variable ${binding.text} is pattern-bound but never referenced elsewhere in this rule`,
+          kind === 'fact-address'
+            ? `Variable ${binding.text} is bound to the fact address but never used in this rule`
+            : `Variable ${binding.text} is pattern-bound but never referenced elsewhere in this rule`,
           DiagnosticSeverity.Hint,
           'variable-unused-pattern',
           { tags: [DiagnosticTag.Unnecessary] }

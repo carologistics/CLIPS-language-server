@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * @file Server entry point: LSP connection, capabilities and handlers.
- * A change in one file can affect diagnostics in another, so any index
- * change re-validates all documents in scope.
+ * A changed file is re-checked at once. Other files are re-checked only if
+ * its definition signature changed (see signature.ts) and they use a changed
+ * name, one per event-loop turn, so requests are answered in between.
  */
 
 import {
@@ -31,9 +32,11 @@ import {
   type WorkspaceSymbolParams
 } from 'vscode-languageserver/node.js';
 import { TextDocument } from 'vscode-languageserver-textdocument';
+import { superclassNames } from './classes.js';
 import { provideCodeActions } from './codeActions.js';
 import { provideCompletion, resolveCompletionItem, type CompletionData } from './completion.js';
 import { collectDeclarationDiagnostics } from './declarationDiagnostics.js';
+import { DeclarationWatcher } from './declarationWatcher.js';
 import { declarationApplies, isDeclarationFile } from './declarations.js';
 import { provideDefinition } from './definitions.js';
 import { collectSemanticDiagnostics, type ProgramContext } from './diagnostics.js';
@@ -52,18 +55,22 @@ import {
   getTree,
   parseDocument
 } from './parsing.js';
+import { compareSignatures, forgetTokens, signatureOf, tokensOf, type Signature, type SignatureChange } from './signature.js';
 import { searchWorkspaceSymbols, toDocumentSymbols } from './symbolQueries.js';
 import { mergeSymbolTables, type SymbolTable } from './symbolTable.js';
 import { uriKey } from './uri.js';
 import {
   addWorkspaceFolders,
+  declarationWatchDirs,
+  indexDeclarationsAbove,
   isIndexedFile,
   isOpen,
   markClosed,
   markOpen,
   removeWorkspaceFolders,
   syncFromDisk,
-  workspaceFolderKeys
+  workspaceFolderKeys,
+  type IndexCount
 } from './workspace.js';
 
 /** The LSP connection; the transport comes from the command line (`--stdio`, `--node-ipc`, ...). */
@@ -81,6 +88,8 @@ let supportsConfiguration = false;
 let supportsConfigurationRegistration = false;
 /** Client allows registering file watchers. */
 let supportsWatcherRegistration = false;
+/** Our own .clpd watcher, if the client can't report file changes. */
+let declarationWatcher: DeclarationWatcher | undefined;
 /** Client renders Markdown in completion documentation. */
 let completionMarkdown = false;
 /** Client supports snippets. */
@@ -181,17 +190,34 @@ connection.onInitialized(async () => {
     connection.workspace.onDidChangeWorkspaceFolders(async (event) => {
       removeWorkspaceFolders(event.removed.map((f) => f.uri));
       const count = await addWorkspaceFolders(event.added.map((f) => f.uri));
-      connection.console.log(`Indexed ${count} .clp file(s) from added workspace folder(s)`);
-      scheduleRevalidation();
+      connection.console.log(`Indexed ${describeCount(count)} from added workspace folder(s)`);
+      declarationWatcher?.watch(declarationWatchDirs());
+      revalidateEverything();
     });
+  }
+
+  if (!supportsWatcherRegistration) {
+    declarationWatcher = new DeclarationWatcher((uris) => void handleFileChanges(uris));
+    connection.console.log('The client reports no file changes: watching .clpd folders');
   }
 
   // Documents opened before indexing finishes are re-checked afterwards.
   void addWorkspaceFolders(initialFolders).then((count) => {
-    connection.console.log(`Indexed ${count} .clp file(s) in the workspace`);
-    scheduleRevalidation();
+    connection.console.log(`Indexed ${describeCount(count)} in the workspace`);
+    declarationWatcher?.watch(declarationWatchDirs());
+    revalidateEverything();
   });
 });
+
+/**
+ * The indexing log text, e.g. `12 .clp file(s) and 1 .clpd file(s)`.
+ *
+ * @param count - What was indexed.
+ * @returns The text.
+ */
+function describeCount(count: IndexCount): string {
+  return `${count.clp} .clp file(s) and ${count.clpd} .clpd file(s)`;
+}
 
 /**
  * Go to definition, across files.
@@ -204,7 +230,7 @@ connection.onDefinition((params: DefinitionParams): Location[] | null => {
   const tree = getTree(uri);
   const scope = getScope(uri);
   if (!tree || !scope) return null;
-  return provideDefinition(tree, scope, uri, params.position, getAllDocuments());
+  return provideDefinition(tree, scope, uri, params.position, getAllDocuments(), programFiles(currentLoadGraph().graph, uri)?.files);
 });
 
 /**
@@ -245,7 +271,8 @@ connection.onCompletion((params: CompletionParams): CompletionItem[] => {
   if (!document || !scope) return [];
   return provideCompletion(document.getText(), document.offsetAt(params.position), params.position, scope, document.uri, {
     snippets: completionSnippetSupport && snippetsEnabled,
-    unlinked: !program
+    unlinked: !program,
+    linked: program && !program.complete ? program.files : undefined
   });
 });
 
@@ -324,15 +351,26 @@ connection.onWorkspaceSymbol((params: WorkspaceSymbolParams): SymbolInformation[
  *
  * @param params - The file events.
  */
-connection.onDidChangeWatchedFiles(async (params: DidChangeWatchedFilesParams) => {
-  let changed = false;
-  for (const event of params.changes) {
-    if (!isIndexedFile(event.uri)) continue;
+connection.onDidChangeWatchedFiles((params: DidChangeWatchedFilesParams) => handleFileChanges(params.changes.map((c) => c.uri)));
+
+/**
+ * Re-reads changed files and re-checks what they affect.
+ *
+ * @param uris - Files created, changed or deleted on disk.
+ */
+async function handleFileChanges(uris: string[]): Promise<void> {
+  const affected = new Set<string>();
+  let everything = false;
+  for (const changed of uris) {
+    if (!isIndexedFile(changed)) continue;
     // Created, changed and deleted are all handled by re-reading; a deleted file is dropped.
-    if (await syncFromDisk(event.uri)) changed = true;
+    const change = await trackChange(changed, () => syncFromDisk(changed));
+    everything ||= change.everything;
+    if (!change.everything) for (const uri of affectedBy(change, changed, true)) affected.add(uri);
   }
-  if (changed) scheduleRevalidation();
-});
+  if (everything) revalidateEverything();
+  else enqueueRevalidation(affected);
+}
 
 /**
  * Parses an open document and publishes its diagnostics.
@@ -460,42 +498,197 @@ function clearPublished(uri: string): void {
   connection.sendDiagnostics({ uri: publishedUri, diagnostics: [] });
 }
 
-/** Re-validates everything in the diagnostics scope and clears the rest. */
-function revalidateAll(): void {
-  const inScope = new Set<string>();
+/** Documents waiting to be re-checked, key to URI, in queue order. */
+const pendingRevalidation = new Map<string, string>();
+/** Whether the queue is being worked off. */
+let revalidating = false;
 
-  for (const document of documents.all()) {
-    inScope.add(uriKey(document.uri));
-    validate(document);
-  }
-
-  if (diagnosticsScope === 'workspace') {
-    for (const { uri } of [...getAllDocuments()]) {
-      if (isOpen(uri)) continue;
-      const key = uriKey(uri);
-      inScope.add(key);
-      const diagnostics = computeDiagnostics(uri);
-      if (diagnostics.length > 0 || published.has(key)) publish(uri, diagnostics);
-    }
-  }
-
-  for (const [key, uri] of [...published]) {
-    if (!inScope.has(key)) clearPublished(uri);
+/**
+ * Queues documents for re-checking. A document already queued is checked
+ * once. Always ends with a `clips/revalidated` notification, also when
+ * nothing was queued, so clients and tests can wait for it.
+ *
+ * @param uris - The documents.
+ */
+function enqueueRevalidation(uris: Iterable<string>): void {
+  for (const uri of uris) pendingRevalidation.set(uriKey(uri), uri);
+  if (!revalidating) {
+    revalidating = true;
+    setImmediate(revalidateNext);
   }
 }
 
-/** Delay before re-validating after the last index change. */
-const REVALIDATION_DELAY_MS = 250;
-/** Pending {@link revalidateAll} call. */
-let revalidationTimer: NodeJS.Timeout | undefined;
+/** Re-checks one queued document per event-loop turn, so requests are answered in between. */
+function revalidateNext(): void {
+  const next = pendingRevalidation.entries().next();
+  if (next.done) {
+    revalidating = false;
+    void connection.sendNotification('clips/revalidated', {});
+    return;
+  }
+  const [key, uri] = next.value;
+  pendingRevalidation.delete(key);
+  recheck(uri);
+  setImmediate(revalidateNext);
+}
 
-/** Runs {@link revalidateAll} once the index stops changing. */
-function scheduleRevalidation(): void {
-  if (revalidationTimer) clearTimeout(revalidationTimer);
-  revalidationTimer = setTimeout(() => {
-    revalidationTimer = undefined;
-    revalidateAll();
-  }, REVALIDATION_DELAY_MS);
+/**
+ * Re-checks one document if it is in the diagnostics scope, else clears it.
+ *
+ * @param uri - The document's URI.
+ */
+function recheck(uri: string): void {
+  const key = uriKey(uri);
+  if (!getTree(uri)) {
+    clearPublished(uri); // dropped from the index meanwhile
+    return;
+  }
+  if (isOpen(uri)) {
+    publish(uri, computeDiagnostics(uri));
+  } else if (diagnosticsScope === 'workspace') {
+    const diagnostics = computeDiagnostics(uri);
+    if (diagnostics.length > 0 || published.has(key)) publish(uri, diagnostics);
+  } else {
+    clearPublished(uri);
+  }
+}
+
+/** Re-checks everything in the diagnostics scope and clears the rest. */
+function revalidateEverything(): void {
+  const inScope = new Map<string, string>();
+  for (const document of documents.all()) inScope.set(uriKey(document.uri), document.uri);
+  if (diagnosticsScope === 'workspace') {
+    for (const { uri } of getAllDocuments()) inScope.set(uriKey(uri), uri);
+  }
+  for (const [key, uri] of [...published]) {
+    if (!inScope.has(key)) clearPublished(uri);
+  }
+  enqueueRevalidation(inScope.values());
+}
+
+/**
+ * A document's current signature or `undefined` if it isn't indexed.
+ *
+ * @param uri - The document's URI.
+ */
+function currentSignature(uri: string): Signature | undefined {
+  const table = getSymbolTable(uri);
+  const text = getText(uri);
+  return table && text !== undefined ? signatureOf(text, table, isDeclarationFile(uri)) : undefined;
+}
+
+/**
+ * Applies a change to a document's index entry and reports what changed in
+ * its signature. The old signature is taken first, before the re-parse.
+ *
+ * @param uri - The document's URI.
+ * @param apply - Re-parses, re-reads or drops the document.
+ * @returns The signature change.
+ */
+async function trackChange(uri: string, apply: () => unknown): Promise<SignatureChange> {
+  const before = currentSignature(uri);
+  await apply();
+  const after = currentSignature(uri);
+  if (!after) forgetTokens(uriKey(uri));
+  if (before === after) return { everything: false, names: new Set() }; // same table, nothing re-parsed
+  return compareSignatures(before, after, definedElsewhereTest(uri));
+}
+
+/**
+ * A test for "another document defines `type|name`", building its set of
+ * keys on first use (one pass over all symbol tables).
+ *
+ * @param uri - The changed document, left out.
+ */
+function definedElsewhereTest(uri: string): (key: string) => boolean {
+  const self = uriKey(uri);
+  let keys: Set<string> | undefined;
+  return (key) => {
+    if (!keys) {
+      keys = new Set();
+      for (const doc of getAllDocuments()) {
+        if (uriKey(doc.uri) === self) continue;
+        for (const entry of doc.table.entries) keys.add(`${entry.definitionNode.type}|${entry.name}`);
+      }
+    }
+    return keys.has(key);
+  };
+}
+
+/**
+ * Documents in the diagnostics scope that a signature change can affect:
+ * those whose text uses a changed name (or a subclass of a changed class)
+ * and the declaration files that describe the changed document.
+ *
+ * @param change - The change. The caller handles `everything`.
+ * @param changedUri - The changed document.
+ * @param includeChanged - Whether the changed document itself is a candidate.
+ * @returns The URIs.
+ */
+function affectedBy(change: SignatureChange, changedUri: string, includeChanged: boolean): string[] {
+  if (change.names.size === 0) return includeChanged ? [changedUri] : [];
+  const names = withSubclasses(change.names, changedUri);
+  const changedKey = uriKey(changedUri);
+  const candidates = new Map<string, string>();
+  for (const document of documents.all()) candidates.set(uriKey(document.uri), document.uri);
+  if (diagnosticsScope === 'workspace') for (const { uri } of getAllDocuments()) candidates.set(uriKey(uri), uri);
+
+  const result: string[] = [];
+  for (const [key, uri] of candidates) {
+    if (key === changedKey) {
+      if (includeChanged) result.push(uri);
+      continue;
+    }
+    if (isDeclarationFile(uri) && declarationApplies(uri, changedUri)) {
+      result.push(uri);
+      continue;
+    }
+    const tokens = tokensOf(key, documents.get(uri)?.getText() ?? getText(uri) ?? '');
+    for (const name of names) {
+      if (tokens.has(name)) {
+        result.push(uri);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Adds the subclasses, direct and indirect, of changed classes: a file can
+ * use a class's slots through a subclass without naming the class.
+ *
+ * @param names - The changed names.
+ * @param uri - A document whose scope has all classes.
+ * @returns The names plus the subclass names.
+ */
+function withSubclasses(names: Set<string>, uri: string): Set<string> {
+  const scope = getScope(uri);
+  if (!scope || scope.classes.size === 0) return names;
+  const result = new Set(names);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [name, entry] of scope.classes) {
+      if (result.has(name)) continue;
+      if (superclassNames(entry.definitionNode).some((parent) => result.has(parent))) {
+        result.add(name);
+        grew = true;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Re-checks what a change made outside the edited document's own check.
+ *
+ * @param uri - The changed document (already re-checked).
+ * @param change - What changed in its signature.
+ */
+function revalidateAfter(uri: string, change: SignatureChange): void {
+  if (change.everything) revalidateEverything();
+  else enqueueRevalidation(affectedBy(change, uri, false));
 }
 
 /** Fetches the `clips` settings, if the client supports `workspace/configuration`. */
@@ -513,18 +706,23 @@ connection.onDidChangeConfiguration(async (change) => {
   const before = diagnosticsScope;
   if (supportsConfiguration) await loadConfiguration();
   else applySettings((change.settings as { clips?: unknown } | null)?.clips);
-  if (diagnosticsScope !== before) scheduleRevalidation();
+  if (diagnosticsScope !== before) revalidateEverything();
 });
 
 /** Marks a document as open; `onDidChangeContent` follows and parses it. */
-documents.onDidOpen((event) => {
+/** Marks the document open, then indexes the .clpd files above it. */
+documents.onDidOpen(async (event) => {
   markOpen(event.document.uri);
+  const found = await indexDeclarationsAbove(event.document.uri);
+  declarationWatcher?.watch(declarationWatchDirs());
+  if (found.length > 0) revalidateEverything();
 });
 
-/** Re-validates a document on every change, then the others. */
+/** Re-checks a document on every change, then the others it can affect. */
 documents.onDidChangeContent((event) => {
-  validate(event.document);
-  scheduleRevalidation();
+  const uri = event.document.uri;
+  // validate is synchronous, so the edited document is published before any queued one
+  void trackChange(uri, () => validate(event.document)).then((change) => revalidateAfter(uri, change));
 });
 
 /**
@@ -535,8 +733,13 @@ documents.onDidClose(async (event) => {
   const uri = event.document.uri;
   markClosed(uri);
   if (diagnosticsScope === 'openFiles') clearPublished(uri);
-  if (await syncFromDisk(uri)) scheduleRevalidation();
+  // The text on disk replaces the editor's, so unsaved changes count as an edit.
+  const change = await trackChange(uri, () => syncFromDisk(uri));
+  if (change.everything) revalidateEverything();
+  else enqueueRevalidation(affectedBy(change, uri, diagnosticsScope === 'workspace'));
 });
+
+connection.onShutdown(() => declarationWatcher?.dispose());
 
 documents.listen(connection);
 connection.listen();

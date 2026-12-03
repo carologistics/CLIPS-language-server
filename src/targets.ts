@@ -495,15 +495,18 @@ function moduleTarget(name: string, reference: SyntaxNode, table: SymbolTable): 
 }
 
 /**
- * The module part of a qualified name, e.g. the `MAIN` in `MAIN::start`.
+ * The module part of a qualified name (the `MAIN` in `MAIN::start`) or the
+ * module of a `defglobal`.
  *
  * @param symbolNode - The symbol at the position.
  * @param table - The lookup scope.
  * @returns The target, or `null`.
  */
 function resolveModuleTarget(symbolNode: SyntaxNode, table: SymbolTable): HoverTarget | null {
-  const qualified = symbolNode.parent;
-  if (qualified?.type !== 'qualified_name' || qualified.children[0]?.id !== symbolNode.id) return null;
+  const parent = symbolNode.parent;
+  // (defglobal MAIN ?*x* = 1): the module the globals go into
+  if (parent?.type === 'name' && parent.parent?.type === 'defglobal_construct') return moduleTarget(symbolNode.text, symbolNode, table);
+  if (parent?.type !== 'qualified_name' || parent.children[0]?.id !== symbolNode.id) return null;
   return moduleTarget(symbolNode.text, symbolNode, table);
 }
 

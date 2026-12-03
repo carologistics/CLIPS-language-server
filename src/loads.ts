@@ -48,6 +48,30 @@ export interface LoadGraph {
   incomplete: Set<string>;
 }
 
+/** Load calls per parsed tree. An edit makes a new tree, so only that file is scanned again. */
+const loadCallCache = new WeakMap<Tree, SyntaxNode[]>();
+
+/**
+ * The `load`/`batch` calls of a tree that have an argument.
+ *
+ * @param tree - A document's tree.
+ * @returns The call nodes.
+ */
+function loadCallNodes(tree: Tree): SyntaxNode[] {
+  let calls = loadCallCache.get(tree);
+  if (!calls) {
+    // Most files load nothing and a text search is much cheaper than the tree walk.
+    const mayLoad = /\(\s*(?:load|batch)\*?[\s)]/.test(tree.rootNode.text);
+    calls = !mayLoad ? [] : tree.rootNode.descendantsOfType('function_call').filter((call) => {
+      if (call.hasError) return false;
+      const command = call.namedChildren[0];
+      return command?.type === 'function_name' && LOAD_COMMANDS.has(command.text) && !!call.namedChildren[1];
+    });
+    loadCallCache.set(tree, calls);
+  }
+  return calls;
+}
+
 /**
  * Builds the load graph over all indexed documents.
  *
@@ -69,12 +93,9 @@ export function buildLoadGraph(
     const calls: LoadCall[] = [];
     const targets = new Set<string>();
 
-    for (const call of doc.tree.rootNode.descendantsOfType('function_call')) {
-      if (call.hasError) continue;
+    for (const call of loadCallNodes(doc.tree)) {
       const command = call.namedChildren[0];
-      if (command?.type !== 'function_name' || !LOAD_COMMANDS.has(command.text)) continue;
       const argument = call.namedChildren[1];
-      if (!argument) continue;
 
       const literal = literalPath(argument);
       const target: LoadTarget =

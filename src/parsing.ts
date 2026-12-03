@@ -335,7 +335,120 @@ export function removeDocument(uri: string): void {
 export function collectSyntaxDiagnostics(tree: Tree): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   walk(tree.rootNode, diagnostics);
+  if (tree.rootNode.hasError) {
+    const likely = likelyParenMistake(tree.rootNode.text);
+    if (likely) diagnostics.push(likely);
+  }
   return diagnostics;
+}
+
+/**
+ * Where a missing or extra `)` most likely is, judged by indentation, since
+ * the parser often reports it only at the next construct. A `)` is missing
+ * before a line indented no deeper than a still open form and extra if the
+ * line after it is still indented as if inside the form.
+ *
+ * @param text - The document text.
+ * @returns The first such place or `null`.
+ */
+function likelyParenMistake(text: string): Diagnostic | null {
+  return likelyParenMistakeIn(text);
+}
+
+/**
+ * Number of ( minus number of ), outside strings and comments.
+ *
+ * @param text - The document text.
+ * @returns The balance.
+ */
+function parenBalance(text: string): number {
+  let balance = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === ';') {
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+    } else if (ch === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+    } else if (ch === '(') balance++;
+    else if (ch === ')') balance--;
+  }
+  return balance;
+}
+
+/**
+ * See {@link likelyParenMistake}.
+ *
+ * @param text - The document text.
+ * @returns The first likely place or `null`.
+ */
+function likelyParenMistakeIn(text: string): Diagnostic | null {
+  const lines = text.split(/\r\n|\r|\n/);
+  const stack: { line: number; indent: number }[] = [];
+  let inString = false;
+  let prevLine = -1; // last line with code
+  let prevEnd = 0; // its length without trailing blanks and comment
+  /** Indent of a line or -1 if it is blank or a comment. */
+  const indentOf = (l: string) => {
+    const m = /^[ \t]*/.exec(l)![0].length;
+    return m === l.length || l[m] === ';' ? -1 : m;
+  };
+  /** The next line with code after `from` or -1. */
+  const nextCodeLine = (from: number) => {
+    for (let i = from + 1; i < lines.length; i++) if (indentOf(lines[i]) >= 0) return i;
+    return -1;
+  };
+  /** An error diagnostic over a range on one line. */
+  const at = (line: number, start: number, end: number, message: string): Diagnostic => ({
+    range: { start: { line, character: start }, end: { line, character: end } },
+    message,
+    severity: DiagnosticSeverity.Error,
+    source: 'clips',
+    code: 'paren-mismatch'
+  });
+
+  // Only a real imbalance counts: more ( than ) means a missing ), fewer an extra one.
+  const balance = parenBalance(text);
+  if (balance === 0) return null;
+
+  for (let ln = 0; ln < lines.length; ln++) {
+    const line = lines[ln];
+    const indent = indentOf(line);
+    // Docstrings are often not indented.
+    if (balance > 0 && !inString && indent >= 0 && line[indent] !== ')' && line[indent] !== '"') {
+      const open = stack.find((o) => indent <= o.indent && o.line < ln);
+      if (open && prevLine >= 0) {
+        return at(prevLine, Math.max(0, prevEnd - 1), prevEnd, `Missing ")": the form opened on line ${open.line + 1} is still open here, but line ${ln + 1} is indented as if it were closed`);
+      }
+    }
+    let codeEnd = 0;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inString) {
+        if (ch === '\\') i++;
+        else if (ch === '"') inString = false;
+        codeEnd = i + 1;
+        continue;
+      }
+      if (ch === ';') break;
+      if (ch === '"') inString = true;
+      else if (ch === '(') stack.push({ line: ln, indent: indent < 0 ? 0 : indent });
+      else if (ch === ')') {
+        const closed = stack.pop();
+        const next = nextCodeLine(ln);
+        const rest = line.slice(i + 1).replace(/;.*/, '').trim();
+        const nextIndented = next >= 0 && indentOf(lines[next]) > 0 && lines[next][indentOf(lines[next])] !== ')';
+        if (balance < 0 && (!closed || (stack.length === 0 && rest === '' && nextIndented))) {
+          return at(ln, i, i + 1, closed ? `Extra ")": it closes the form opened on line ${closed.line + 1}, but line ${next + 1} is still indented as part of it` : 'Extra ")": there is no open form to close');
+        }
+      }
+      if (!/[ \t]/.test(ch)) codeEnd = i + 1;
+    }
+    if (indent >= 0 || inString) {
+      prevLine = ln;
+      prevEnd = codeEnd;
+    }
+  }
+  return null;
 }
 
 /** Longest snippet of code quoted in a syntax error message. */

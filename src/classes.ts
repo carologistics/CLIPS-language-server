@@ -82,7 +82,7 @@ export function isDefclassSuperclassName(nameNode: SyntaxNode, defclassNode: Syn
  * @param defclass - A `defclass_construct` node.
  * @returns The superclass names.
  */
-function superclassNames(defclass: SyntaxNode): string[] {
+export function superclassNames(defclass: SyntaxNode): string[] {
   return defclass.children
     .filter((c) => c.type === 'name' && isDefclassSuperclassName(c, defclass))
     .map((c) => nameKey(c));

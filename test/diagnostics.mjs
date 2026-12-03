@@ -199,6 +199,12 @@ const src = `(deftemplate cheese
   (cheese (temp 7.0) (tags a b c))
   (shelf-count (+ 1 2)))
 
+(defrule fact-address-reads
+  ?addr <- (ok-template (a ?av))
+  ?unread <- (ok-template (b ?av))
+  =>
+  (printout t ?addr:b ?av crlf))
+
 (load "rules.clp")
 (reset)
 (printout t "ready" crlf)
@@ -369,6 +375,8 @@ try {
   expect('single-field var on a multislot', 'slot-arity-single-on-multi', lineOf('(tags ?one)'));
 
   expect('LHS pattern-bound var never referenced elsewhere', 'variable-unused-pattern', lineOf('(tags ?one)'));
+  expectClean('fact address read only through ?f:slot is used', lineOf('?addr <- (ok-template'));
+  expect('fact address never read', 'variable-unused-pattern', lineOf('?unread <- (ok-template'));
   expectClean('single-field var between $? wildcards on a multislot (element match)', lineOf('(cheese (tags $? ?t $?))'));
 
   // More checks
