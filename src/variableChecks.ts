@@ -558,6 +558,9 @@ export function checkRebindTypeConflicts(root: SyntaxNode, table: SymbolTable, o
  * @returns The label with its article, e.g. `a parameter`.
  */
 function structuralBindingLabel(node: SyntaxNode): string {
+  const kind = bindingKind(node);
+  if (kind === 'loop') return 'a loop variable';
+  if (kind === 'query') return 'a query variable';
   switch (node.type) {
     case 'regular_parameter':
     case 'parameter':
@@ -598,12 +601,21 @@ export function checkVariableShadowing(root: SyntaxNode, out: Diagnostic[]): voi
       const assignments = sites.filter(isBindTarget);
       if (assignments.length === 0) continue;
 
-      const structural = sites.filter((n) => !isBindTarget(n) && structuralBindingLabel(n) !== 'a parameter');
-      if (structural.length > 0) {
+      // A loop or query variable only exists inside its loop or query, so
+      // it only counts for a bind within that body.
+      const relevant = (bind: SyntaxNode) =>
+        sites.filter((n) => {
+          if (isBindTarget(n) || structuralBindingLabel(n) === 'a parameter') return false;
+          const body = bindingBody(n);
+          return !body || (body.startIndex <= bind.startIndex && bind.endIndex <= body.endIndex);
+        });
+      const shadowing = assignments.find((bind) => relevant(bind).length > 0);
+      if (shadowing) {
+        const structural = relevant(shadowing);
         out.push(
           diag(
-            assignments[0],
-            `${assignments[0].text} rebinds a name already used as ${structuralBindingLabel(structural[0])} -- consider a different variable name to avoid confusion`,
+            shadowing,
+            `${shadowing.text} rebinds a name already used as ${structuralBindingLabel(structural[0])} -- consider a different variable name to avoid confusion`,
             DiagnosticSeverity.Hint,
             'variable-shadow'
           )

@@ -205,6 +205,21 @@ const src = `(deftemplate cheese
   =>
   (printout t ?addr:b ?av crlf))
 
+(deffunction bind-value-is-read ()
+  (bind ?copied ?nowhere)
+  ?copied)
+
+(deffunction loop-variable-ends-with-loop ()
+  (progn$ (?item (create$ a b)) (printout t ?item crlf))
+  (bind ?item 1)
+  ?item)
+
+(deffunction read-before-bind ()
+  (printout t ?late crlf)
+  (bind ?early ?late)
+  (bind ?late 2)
+  ?early)
+
 (load "rules.clp")
 (reset)
 (printout t "ready" crlf)
@@ -407,6 +422,11 @@ try {
   // rebinding a pattern-bound name gets the hint.
   expectClean('bind reusing a parameter name is not flagged', lineOf('(bind ?x (+ ?x 1))'));
   expect('bind reuses a pattern-bound name', 'variable-shadow', lineOf('(bind ?matched 2)'));
+  // Only the variable right after bind is bound. The value's variables are reads.
+  expect('unbound variable in a bind value', 'variable-unbound', lineOf('(bind ?copied ?nowhere)'));
+  expect('read before the first bind, also inside a bind value', 'variable-used-before-bound', lineOf('(bind ?early ?late)'));
+  // A loop variable only exists inside its loop.
+  expectClean('bind after a loop is not a rebinding', lineOf('(bind ?item 1)'));
 
   // Fact actions: an asserted fact head is not a call; a call in a modify slot value is.
   expectClean('asserted ordered fact sharing a deffunction name is not a call', lineOf('(assert (needs-two-args))'));
