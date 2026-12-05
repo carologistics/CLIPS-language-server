@@ -2,7 +2,7 @@
   "name": "clips-language-client",
   "displayName": "CLIPS Language Support",
   "description": "Language client for the CLIPS language server",
-  "version": "0.0.1",
+  "version": "0.9.0",
   "private": true,
   "publisher": "local-dev",
   "engines": {
@@ -23,6 +23,12 @@
     "configuration": {
       "title": "CLIPS",
       "properties": {
+        "clips.server.nodePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Node.js executable that runs the language server (version 20 or later). Empty means `node` from PATH. Restart VS Code after changing it."
+        },
         "clips.diagnostics.scope": {
           "type": "string",
           "enum": ["openFiles", "workspace"],
@@ -56,12 +62,15 @@
   },
   "scripts": {
     "build": "tsc -p .",
-    "watch": "tsc -p . --watch"
+    "watch": "tsc -p . --watch",
+    "stage-server": "npm --prefix .. run build && node scripts/stage-server.mjs",
+    "package": "npm run build && npm run stage-server && node scripts/package.mjs"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
+    "@vscode/vsce": "^4.1.1",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.7.0"

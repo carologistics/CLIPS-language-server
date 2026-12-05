@@ -1,0 +1,83 @@
+# Builds one VS Code extension for all platforms. The grammar's native module
+# is compiled on each platform and all of them go into the same package.
+name: Extension
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  grammar:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: linux-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
+          - { os: macos-latest, target: darwin-arm64 }
+          - { os: windows-latest, target: win32-x64 }
+          - { os: windows-11-arm, target: win32-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: carologistics/Tree-Sitter-CLIPS
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: Collect the native module
+        shell: bash
+        run: |
+          mkdir -p prebuilds/${{ matrix.target }}
+          cp build/Release/tree_sitter_clips_binding.node prebuilds/${{ matrix.target }}/tree-sitter-clips.node
+      - name: Check that it loads
+        shell: bash
+        run: rm -rf build && node --input-type=module -e "import g from './bindings/node/index.js'; if (!g.language) process.exit(1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-${{ matrix.target }}
+          path: prebuilds/
+
+  package:
+    needs: grammar
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: CLIPS-Language-Server
+      - uses: actions/checkout@v4
+        with:
+          repository: carologistics/Tree-Sitter-CLIPS
+          path: Tree-Sitter-CLIPS
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prebuild-*
+          path: Tree-Sitter-CLIPS/prebuilds
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build the server
+        working-directory: CLIPS-Language-Server
+        run: |
+          npm ci --install-links
+          npm run build
+          node test/smoke.mjs
+      - name: Package the extension
+        working-directory: CLIPS-Language-Server/client
+        run: |
+          npm ci
+          npm run package -- --universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: CLIPS-Language-Server/client/*.vsix
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: CLIPS-Language-Server/client/*.vsix

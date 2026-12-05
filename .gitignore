@@ -2,3 +2,6 @@ node_modules/
 dist/
 client/node_modules
 client/out
+client/server/
+*.vsix
+__pycache__/

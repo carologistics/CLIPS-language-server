@@ -1,0 +1,28 @@
+# Sources and build config of the client
+src/**
+scripts/**
+tsconfig.json
+**/*.map
+**/*.ts
+!server/node_modules/**/*.d.ts
+
+# Old packages
+*.vsix
+
+# Build leftovers of the native grammar (only build/Release/*.node is needed)
+server/node_modules/**/build/Release/obj.target/**
+server/node_modules/**/build/Release/.deps/**
+server/node_modules/**/build/Release/obj/**
+server/node_modules/**/build/*.mk
+server/node_modules/**/build/Makefile
+server/node_modules/**/build/config.gypi
+server/node_modules/**/build/*.vcxproj*
+server/node_modules/**/build/*.sln
+server/node_modules/tree-sitter-clips/node-addon-api/**
+
+# C sources and headers are only needed to compile, not at run time
+server/node_modules/**/src/**/*.c
+server/node_modules/**/src/**/*.cc
+server/node_modules/**/src/**/*.h
+server/node_modules/**/vendor/**
+server/node_modules/**/*.gyp
