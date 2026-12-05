@@ -7,7 +7,21 @@ on:
   workflow_dispatch:
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag matches the extension version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(node -p "require('./client/package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in client/package.json"
+            exit 1
+          fi
+
   package:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -60,10 +74,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+      # The release notes are the message of the tag. Checkout drops it, so
+      # the tag is fetched again.
+      - name: Read the tag message
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
       - uses: actions/download-artifact@v5
         with:
           pattern: extension-*
+          path: vsix
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: '*.vsix'
+          body_path: notes.md
+          files: vsix/*.vsix
