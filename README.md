@@ -75,14 +75,28 @@ The server is started as `clips-language-server --stdio` and handles `.clp`, `.C
 
 ### VS Code
 
-The extension in [client/](client/) is still in development. To try it:
+Download the extension for your system from the [Releases](https://github.com/carologistics/CLIPS-language-server/releases) page:
 
-1. Run `npm install` inside `client/` first. Otherwise the extension fails with "Cannot find module 'vscode'" errors.
-2. Open this repository in VS Code and press F5 ("Launch CLIPS Client") to start an Extension Development Host with the server attached.
+| System | File |
+|---|---|
+| Linux x64 | `clips-language-server-linux-x64-<version>.vsix` |
+| Linux ARM | `clips-language-server-linux-arm64-<version>.vsix` |
+| macOS Intel | `clips-language-server-darwin-x64-<version>.vsix` |
+| macOS Apple silicon | `clips-language-server-darwin-arm64-<version>.vsix` |
+| Windows x64 | `clips-language-server-win32-x64-<version>.vsix` |
+| Windows ARM | `clips-language-server-win32-arm64-<version>.vsix` |
 
-Settings go in `settings.json` under `clips.*`.
+Install it with **Extensions: Install from VSIX...** from the Command Palette or on the command line:
+
+```
+code --install-extension clips-language-server-linux-x64-<version>.vsix
+```
+
+The server is included, so you don't need to build anything. It runs on your own Node.js 20 or later, which must be installed. If `node` is not on your PATH, set `clips.server.nodePath` to the full path of the node executable. Settings go in `settings.json` under `clips.*`.
 
 **Linux:** do not use the snap version of VS Code. It loads an old `libstdc++` from `/snap/core20` and the server crashes with `GLIBCXX_3.4.31 not found`. Install the `.deb` from [code.visualstudio.com](https://code.visualstudio.com/) instead.
+
+To build the extension yourself, run `npm install` and `npm run package` inside `client/` after building the server. This produces the `.vsix` for your own system. To work on the extension, open this repository in VS Code and press F5 ("Launch CLIPS Client").
 
 ### Neovim (0.11+)
 
@@ -150,6 +164,7 @@ When the client supports dynamic registration, the server registers its own watc
 
 | Setting | Values | Default | Description |
 |---|---|---|---|
+| `clips.server.nodePath` | path | empty | VS Code only. The Node.js executable that runs the server. Empty means `node` from your PATH. |
 | `clips.diagnostics.scope` | `openFiles`, `workspace` | `openFiles` | Report errors and warnings only for open files or for every `.clp` file in the workspace. |
 | `clips.completion.snippets` | `true`, `false` | `true` | Insert argument placeholders and construct skeletons when accepting a completion. Turn it off to insert plain names. Only applies if the client supports snippets. |
 | `clips.completion.unlinkedFiles` | `include`, `exclude` | `include` | For a file that no `(load ...)` links to other files: whether completion also suggests constructs from the rest of the workspace. Files that belong to a known program always get exactly that program's constructs. |
@@ -162,13 +177,9 @@ data/builtins.json        signatures and docs of the CLIPS built-in functions
 scripts/
   dump-host/dump.clp      writes host.clpd from inside a host program
   extract-builtins/       regenerates data/builtins.json from the CLIPS source and manual
-client/                   VS Code extension (in development)
+client/                   VS Code extension
 test/                     one test file per feature, run with node test/<name>.mjs after a build
 ```
-
-### How the analysis is split up
-
-The server keeps every `.clp` and `.clpd` file of the workspace parsed and indexed. A request or a check then only looks things up in these indexes. The files in `src/` follow the steps of that analysis.
 
 **1. Documents and parsing**
 

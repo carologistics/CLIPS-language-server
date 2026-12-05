@@ -1,6 +1,6 @@
 /**
  * @file Packages the extension for the platform this runs on, e.g.
- * clips-language-client-linux-x64-0.9.0.vsix. The target is set because the
+ * clips-language-server-linux-x64-0.9.0.vsix. The target is set because the
  * native modules in server/ are built for this platform only, so VS Code
  * refuses to install the package anywhere else.
  */

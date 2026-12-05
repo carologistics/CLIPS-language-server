@@ -1,6 +1,6 @@
 {
-  "name": "clips-language-client",
-  "displayName": "CLIPS Language Support",
+  "name": "clips-language-server",
+  "displayName": "CLIPS Language Server",
   "description": "Language client for the CLIPS language server",
   "version": "0.9.0",
   "private": true,
