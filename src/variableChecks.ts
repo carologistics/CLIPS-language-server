@@ -459,6 +459,11 @@ export function checkUnusedPatternVariables(root: SyntaxNode, out: Diagnostic[])
       if ((reads.get(binding.id) ?? 0) > 0) continue;
       const defs = findLocalDefinitions(binding);
       if (defs.length !== 1 || defs[0].id !== binding.id) continue;
+      const negated = enclosingNegatedCE(binding, scope);
+      // A fact address there is already a syntax error.
+      if (negated && kind === 'fact-address') continue;
+      // A use outside the CE is reported as out of scope, not as unused.
+      if (negated && usedOutside(binding, negated, scope)) continue;
       out.push(
         diag(
           binding,
@@ -472,6 +477,34 @@ export function checkUnusedPatternVariables(root: SyntaxNode, out: Diagnostic[])
       );
     }
   }
+}
+
+/**
+ * The outermost `not`, `exists` or `forall` CE around a node.
+ *
+ * @param node - A node in the rule.
+ * @param scope - The rule body, where the search stops.
+ * @returns The CE or `null`.
+ */
+function enclosingNegatedCE(node: SyntaxNode, scope: SyntaxNode): SyntaxNode | null {
+  let found: SyntaxNode | null = null;
+  for (let a = node.parent; a && a.id !== scope.id; a = a.parent) {
+    if (a.type === 'not_CE' || a.type === 'exists_CE' || a.type === 'forall_CE') found = a;
+  }
+  return found;
+}
+
+/**
+ * @param binding - A variable bound inside `ce`.
+ * @param ce - A `not`, `exists` or `forall` CE.
+ * @param scope - The rule body.
+ * @returns Whether the variable also appears outside `ce`.
+ */
+function usedOutside(binding: SyntaxNode, ce: SyntaxNode, scope: SyntaxNode): boolean {
+  const name = bareVarName(binding.text);
+  return scope
+    .descendantsOfType(VAR_TYPES)
+    .some((v) => bareVarName(v.text) === name && (v.startIndex < ce.startIndex || v.startIndex >= ce.endIndex));
 }
 
 // variable-rebind-type-conflict

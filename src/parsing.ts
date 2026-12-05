@@ -327,7 +327,7 @@ export function removeDocument(uri: string): void {
 }
 
 /**
- * Syntax diagnostics: one per ERROR or missing node.
+ * Syntax diagnostics: one per ERROR or missing node and per CE that CLIPS rejects.
  *
  * @param tree - A parsed tree.
  * @returns The diagnostics in document order.
@@ -550,7 +550,7 @@ function hiddenErrorMessage(node: SyntaxNode): string {
 }
 
 /**
- * Reports ERROR and missing nodes. A subtree with `hasError` and nothing
+ * Reports ERROR and missing nodes and CEs that CLIPS rejects. A subtree with `hasError` and nothing
  * reported is reported at its deepest erroneous node.
  *
  * @param node - The subtree.
@@ -579,13 +579,18 @@ function walk(node: SyntaxNode, diagnostics: Diagnostic[]): boolean {
   if (node.isMissing) {
     // The name a marked mistake requires, inserted by recovery.
     const prev = node.previousSibling;
-    const marked = prev?.type === 'invalid_variable_name' ? markedMistake(prev) : prev?.type === 'logical' && node.parent ? markedMistake(node.parent) : null;
+    const marked = prev?.type === 'invalid_variable_name' ? markedMistake(prev) : null;
     diagnostics.push(
       marked
         ? { severity: DiagnosticSeverity.Error, range: toRange(marked.node), message: marked.message, source: 'clips' }
         : { severity: DiagnosticSeverity.Error, range: toRange(node), message: missingMessage(node), source: 'clips' }
     );
     reported = true;
+  }
+
+  const misused = misusedCE(node);
+  if (misused) {
+    diagnostics.push({ severity: DiagnosticSeverity.Error, range: toRange(misused.node), message: misused.message, source: 'clips' });
   }
 
   for (const child of node.children) {
@@ -604,6 +609,43 @@ function walk(node: SyntaxNode, diagnostics: Diagnostic[]): boolean {
   return reported;
 }
 
+/** CEs that can't contain a logical CE or a fact address binding. */
+const NEGATED_CES = new Set(['not_CE', 'exists_CE', 'forall_CE']);
+
+/**
+ * A CE the grammar accepts but CLIPS rejects. After another CE of the rule a
+ * logical CE is parsed as a `misplaced_logical_CE`.
+ *
+ * @param node - Any node.
+ * @returns The message and where to report it or `null` if the node is fine.
+ */
+function misusedCE(node: SyntaxNode): { node: SyntaxNode; message: string } | null {
+  const keyword = node.child(1) ?? node;
+  if (node.type === 'misplaced_logical_CE') {
+    return { node: keyword, message: 'Logical CEs must come before all other conditional elements of a rule' };
+  }
+  if (node.type === 'forall_CE' && node.namedChildren.filter((c) => c.type === 'conditional_element').length < 2) {
+    return { node: keyword, message: 'forall needs at least two conditional elements' };
+  }
+  if ((node.type === 'logical_CE' || node.type === 'assigned_pattern_CE') && insideNegatedCE(node)) {
+    return node.type === 'logical_CE'
+      ? { node: keyword, message: "Logical CEs can't be used inside not, exists or forall" }
+      : { node: node.child(0) ?? node, message: "Fact addresses can't be bound inside not, exists or forall" };
+  }
+  return null;
+}
+
+/**
+ * @param node - A node inside a rule.
+ * @returns Whether a not, exists or forall CE of the same rule contains it.
+ */
+function insideNegatedCE(node: SyntaxNode): boolean {
+  for (let a = node.parent; a && a.type !== 'defrule_body'; a = a.parent) {
+    if (NEGATED_CES.has(a.type)) return true;
+  }
+  return false;
+}
+
 /** A mistake marked by a dead-end grammar rule. */
 interface MarkedMistake {
   /** Where to report it. */
@@ -614,7 +656,7 @@ interface MarkedMistake {
 
 /**
  * Mistakes the grammar marks with rules that can't complete
- * (`invalid_variable_name`, `_misplaced_logical_CE`). They get their own
+ * (`invalid_variable_name`). They get their own
  * message instead of whatever recovery made of the code around them.
  *
  * @param node - Any node.
@@ -627,10 +669,6 @@ function markedMistake(node: SyntaxNode): MarkedMistake | null {
     const before = node.startIndex > 0 ? node.tree.rootNode.descendantForIndex(node.startIndex - 1, node.startIndex) : null;
     if (before?.type !== '?' && before?.type !== '$?') return null;
     return { node, message: `"${before.type}${node.text}" is not a valid variable: a variable name must start with a letter` };
-  }
-  // A logical CE after another CE: only `(` and the keyword remain.
-  if (node.type === 'conditional_element' && node.child(1)?.type === 'logical' && !node.children.some((c) => c.type === 'logical_CE')) {
-    return { node: node.child(1)!, message: 'Logical CEs must come before all other conditional elements of a rule' };
   }
   return null;
 }

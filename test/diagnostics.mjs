@@ -220,6 +220,15 @@ const src = `(deftemplate cheese
   (bind ?late 2)
   ?early)
 
+(defrule escaped-use-is-not-unused
+  (not (ok-template (a ?gone)))
+  =>
+  (printout t ?gone crlf))
+
+(defrule fact-address-in-not
+  (not ?inner <- (ok-template))
+  =>)
+
 (load "rules.clp")
 (reset)
 (printout t "ready" crlf)
@@ -343,6 +352,19 @@ function expectClean(label, line) {
 }
 
 /**
+ * Checks that no diagnostic with `code` starts on `line`.
+ *
+ * @param label - What is checked.
+ * @param code - The code without `clips(...)`.
+ * @param line - The line, 0-based.
+ */
+function expectNo(label, code, line) {
+  const hit = diagnostics.some((d) => d.code === `clips(${code})` && d.range.start.line === line);
+  console.log(`${hit ? 'FAIL' : 'PASS'}  ${label}`);
+  if (hit) failures++;
+}
+
+/**
  * Checks that a diagnostic with `code` exists, on any line. For checks whose
  * line depends on map iteration order.
  *
@@ -393,6 +415,9 @@ try {
   expectClean('fact address read only through ?f:slot is used', lineOf('?addr <- (ok-template'));
   expect('fact address never read', 'variable-unused-pattern', lineOf('?unread <- (ok-template'));
   expectClean('single-field var between $? wildcards on a multislot (element match)', lineOf('(cheese (tags $? ?t $?))'));
+  expect('variable from a not read on the RHS', 'variable-scope-escape', lineOf('(printout t ?gone crlf)'));
+  expectNo('variable from a not read on the RHS is not unused', 'variable-unused-pattern', lineOf('(a ?gone)'));
+  expectNo('fact address inside not is left to the syntax error', 'variable-unused-pattern', lineOf('?inner <-'));
 
   // More checks
   expect('unknown function call', 'function-unknown', lineOf('(totally-made-up-function 1))'));
