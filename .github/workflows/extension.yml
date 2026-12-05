@@ -1,5 +1,4 @@
-# Builds one VS Code extension for all platforms. The grammar's native module
-# is compiled on each platform and all of them go into the same package.
+# Builds the VS Code extension once per platform, each on its own runner.
 name: Extension
 
 on:
@@ -8,8 +7,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  grammar:
+  package:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, target: linux-x64 }
@@ -20,47 +20,23 @@ jobs:
           - { os: windows-11-arm, target: win32-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: carologistics/Tree-Sitter-CLIPS
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm ci
-      - name: Collect the native module
-        shell: bash
-        run: |
-          mkdir -p prebuilds/${{ matrix.target }}
-          cp build/Release/tree_sitter_clips_binding.node prebuilds/${{ matrix.target }}/tree-sitter-clips.node
-      - name: Check that it loads
-        shell: bash
-        run: rm -rf build && node --input-type=module -e "import g from './bindings/node/index.js'; if (!g.language) process.exit(1)"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: prebuild-${{ matrix.target }}
-          path: prebuilds/
-
-  package:
-    needs: grammar
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: CLIPS-Language-Server
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: carologistics/Tree-Sitter-CLIPS
           path: Tree-Sitter-CLIPS
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v5
         with:
-          pattern: prebuild-*
-          path: Tree-Sitter-CLIPS/prebuilds
-          merge-multiple: true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+          node-version: 24
+      # The node-gyp that comes with npm may not know the runner's Visual Studio.
+      - name: Use the latest node-gyp
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          npm install -g node-gyp@latest
+          echo "npm_config_node_gyp=$(npm root -g)/node-gyp/bin/node-gyp.js" >> "$GITHUB_ENV"
       - name: Build the server
         working-directory: CLIPS-Language-Server
         run: |
@@ -71,13 +47,23 @@ jobs:
         working-directory: CLIPS-Language-Server/client
         run: |
           npm ci
-          npm run package -- --universal
+          npm run package
       - uses: actions/upload-artifact@v4
         with:
-          name: extension
+          name: extension-${{ matrix.target }}
           path: CLIPS-Language-Server/client/*.vsix
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          files: CLIPS-Language-Server/client/*.vsix
+          pattern: extension-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: '*.vsix'

@@ -1,9 +1,8 @@
 /**
  * @file Copies the built server (dist, data and its runtime dependencies)
  * into client/server/ so that `vsce package` puts it into the extension.
- * The grammar's native module is built for this machine unless the grammar
- * has prebuilds/ for other platforms. Run `npm run build` in the repository
- * root first.
+ * The native modules are kept for this platform only, so the package only
+ * works here. Run `npm run build` in the repository root first.
  */
 
 import { execSync } from 'node:child_process';
@@ -50,5 +49,15 @@ execSync('npm install --omit=dev --install-links --no-audit --no-fund --no-packa
   cwd: outDir,
   stdio: 'inherit'
 });
+
+// tree-sitter ships prebuilt modules for all platforms. Only this one is needed.
+const platform = `${process.platform}-${process.arch}`;
+for (const pkg of readdirSync(join(outDir, 'node_modules'))) {
+  const prebuilds = join(outDir, 'node_modules', pkg, 'prebuilds');
+  if (!existsSync(prebuilds)) continue;
+  for (const dir of readdirSync(prebuilds)) {
+    if (dir !== platform) rmSync(join(prebuilds, dir), { recursive: true, force: true });
+  }
+}
 
 console.log(`Server staged in ${outDir}`);
