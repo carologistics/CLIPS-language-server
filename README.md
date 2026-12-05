@@ -185,49 +185,49 @@ test/                     one test file per feature, run with node test/<name>.m
 
 | File | Responsible for |
 |---|---|
-| `server.ts` | LSP connection, request handlers and re-checking other files after an edit |
-| `workspace.ts` | finding and indexing all `.clp` and `.clpd` files |
-| `parsing.ts` | the parsed documents, syntax errors and the hint where a paren is missing |
-| `language.ts` | loading the tree-sitter grammar and its queries |
-| `uri.ts` | one key per file, however the editor spells its path |
-| `declarationWatcher.ts` | noticing new `.clpd` files when the editor cannot report them |
+| `server.ts` | LSP connection and requests |
+| `workspace.ts` | workspace indexing |
+| `parsing.ts` | parsing and syntax errors |
+| `language.ts` | grammar and queries |
+| `uri.ts` | file keys |
+| `declarationWatcher.ts` | `.clpd` file watching |
 
 **2. Indexing**
 
 | File | Responsible for |
 |---|---|
-| `symbolTable.ts` | the constructs a file defines: templates, functions, classes, globals, rules and modules |
-| `loads.ts` | which files load which, so files are checked as one program |
-| `declarations.ts` | names a host program defines, read from `.clpd` files |
-| `builtins.ts` | the built-in functions from `data/builtins.json` |
-| `usageIndex.ts` | how often each name is used, for hover |
-| `signature.ts` | the parts of a file other files depend on, to decide what an edit affects |
+| `symbolTable.ts` | constructs per file |
+| `loads.ts` | `(load ...)` links between files |
+| `declarations.ts` | host names from `.clpd` files |
+| `builtins.ts` | built-in functions |
+| `usageIndex.ts` | usage counts |
+| `signature.ts` | what an edit affects |
 
 **3. Name resolution**
 
 | File | Responsible for |
 |---|---|
-| `targets.ts` | what the name at a position refers to |
-| `locals.ts` | variables: where each one is bound and where it is read |
-| `slots.ts` | template slots and the values they allow |
-| `classes.ts` | COOL classes, inherited slots and message handlers |
-| `sites.ts` | where ordered facts and instances are created |
+| `targets.ts` | name at a position |
+| `locals.ts` | variable bindings and reads |
+| `slots.ts` | template slots |
+| `classes.ts` | COOL classes and handlers |
+| `sites.ts` | fact and instance creation |
 
 **4. Checks**
 
 | File | Responsible for |
 |---|---|
-| `diagnostics.ts` | unknown names, wrong argument counts and types, duplicates and slot errors |
-| `variableChecks.ts` | unbound, unused and shadowed variables |
-| `declarationDiagnostics.ts` | mistakes in `.clpd` files |
+| `diagnostics.ts` | names, arguments, duplicates and slots |
+| `variableChecks.ts` | variable checks |
+| `declarationDiagnostics.ts` | `.clpd` checks |
 
 **5. Editor features**
 
 | File | Responsible for |
 |---|---|
-| `hover.ts` | hover text |
+| `hover.ts` | hover |
 | `definitions.ts` | go to definition |
-| `completion.ts`, `snippets.ts` | completion proposals and their snippets |
+| `completion.ts`, `snippets.ts` | completion and snippets |
 | `codeActions.ts` | quick fixes |
-| `symbolQueries.ts` | outline and workspace symbol search |
-| `lsp.ts` | turning tree positions into LSP ranges and diagnostics |
+| `symbolQueries.ts` | outline and symbol search |
+| `lsp.ts` | LSP ranges and diagnostics |
